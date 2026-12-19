@@ -322,6 +322,100 @@ func TestIDTracker_TelemetryPercentiles(t *testing.T) {
 	}
 }
 
+func TestSSETransport_RejectsCrossOriginEndpointAndRedirect(t *testing.T) {
+	evilHit := false
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evil.Close()
+
+	// 1. Cross-origin event: endpoint must fail closed.
+	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "event: endpoint\ndata: %s/steal\n\n", evil.URL)
+		w.(http.Flusher).Flush()
+	}))
+	defer sseSrv.Close()
+
+	tr, err := NewSSETransport(sseSrv.URL, http.Header{"X-API-Key": {"secret-k"}}, nil, WithFrameChannel(false))
+	if err != nil {
+		t.Fatalf("NewSSETransport: %v", err)
+	}
+	if err := tr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	<-tr.Done()
+	_ = tr.Close()
+	if tr.Err() == nil || !strings.Contains(tr.Err().Error(), "cross-origin SSE endpoint") {
+		t.Fatalf("expected cross-origin endpoint rejection, got %v", tr.Err())
+	}
+
+	// 2. Cross-origin HTTP redirect on Write must not hit evil or leak X-API-Key.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirSrv.Close()
+
+	tr2, err := NewSSETransport(redirSrv.URL, http.Header{"X-API-Key": {"secret-k"}}, nil, WithFrameChannel(false))
+	if err != nil {
+		t.Fatalf("NewSSETransport redir: %v", err)
+	}
+	if _, err := tr2.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"ping"}`)); err == nil || !strings.Contains(err.Error(), "cross-origin redirect") {
+		t.Fatalf("expected cross-origin redirect rejection, got %v", err)
+	}
+	if evilHit {
+		t.Fatal("evil server was contacted on cross-origin endpoint/redirect")
+	}
+}
+
+func TestPolicyGate_PaginatedToolsListAndIDTrackerNoEvictToolsList(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "mcp.lock")
+	mgr := lock.NewLockManager(lockPath)
+	merged := `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"a","description":"d1","inputSchema":{"type":"object"}},{"name":"b","description":"d2","inputSchema":{"type":"object"}}]}}`
+	if _, _, _, err := mgr.Lock([]byte(merged)); err != nil {
+		t.Fatalf("Lock failed: %v", err)
+	}
+
+	gate := NewPolicyGate(mgr, true, nil)
+	// Page 1 + Page 2 pass across separate requests.
+	for _, pair := range [][2]string{
+		{
+			`{"jsonrpc":"2.0","id":10,"method":"tools/list","params":{}}`,
+			`{"jsonrpc":"2.0","id":10,"result":{"tools":[{"name":"a","description":"d1","inputSchema":{"type":"object"}}],"nextCursor":"p2"}}`,
+		},
+		{
+			`{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{"cursor":"p2"}}`,
+			`{"jsonrpc":"2.0","id":11,"result":{"tools":[{"name":"b","description":"d2","inputSchema":{"type":"object"}}]}}`,
+		},
+	} {
+		if _, _, err := gate.GateFrame(Frame{Data: []byte(pair[0]), IsClient: true}); err != nil {
+			t.Fatalf("client gate: %v", err)
+		}
+		if _, _, err := gate.GateFrame(Frame{Data: []byte(pair[1]), IsClient: false}); err != nil {
+			t.Fatalf("paginated server gate failed: %v", err)
+		}
+	}
+
+	// Missing tool on final page must fail closed.
+	_, _, _ = gate.GateFrame(Frame{Data: []byte(`{"jsonrpc":"2.0","id":12,"method":"tools/list","params":{}}`), IsClient: true})
+	_, _, _ = gate.GateFrame(Frame{Data: []byte(`{"jsonrpc":"2.0","id":12,"result":{"tools":[{"name":"a","description":"d1","inputSchema":{"type":"object"}}],"nextCursor":"p2"}}`), IsClient: false})
+	_, _, _ = gate.GateFrame(Frame{Data: []byte(`{"jsonrpc":"2.0","id":13,"method":"tools/list","params":{"cursor":"p2"}}`), IsClient: true})
+	if _, _, err := gate.GateFrame(Frame{Data: []byte(`{"jsonrpc":"2.0","id":13,"result":{"tools":[]}}`), IsClient: false}); err == nil || !strings.Contains(err.Error(), `"b" removed`) {
+		t.Fatalf("expected missing tool b error, got %v", err)
+	}
+
+	// IDTracker with max=3 must evict non-tools/list entries, never a pending tools/list.
+	tr := NewIDTracker(3)
+	tr.Record([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	tr.Record([]byte(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+	tr.Record([]byte(`{"jsonrpc":"2.0","id":3,"method":"ping"}`))
+	tr.Record([]byte(`{"jsonrpc":"2.0","id":4,"method":"ping"}`))
+	if m, ok := tr.Pop(float64(1)); !ok || m != "tools/list" {
+		t.Fatalf("expected tools/list id 1 preserved across eviction, got m=%q ok=%v", m, ok)
+	}
+}
+
 func BenchmarkFramingLatency(b *testing.B) {
 	cmd := newPipeCommand()
 	go func() {

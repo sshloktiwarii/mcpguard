@@ -96,7 +96,8 @@ Commands:
   wrap    Transparent proxy for MCP servers (stdio or HTTP/SSE)
   lock    Generate or update mcp.lock from tools/list
   verify  Verify tools/list against mcp.lock (CI gate)
-  audit   Print token usage estimate for tools/list
+  audit   Print token usage estimate for tools/list (exits 0; use verify to gate CI)
+  init    Auto-wrap Claude Desktop, Cursor, or VS Code MCP JSON configs
 
 Flags:
   --trace <path>      Write redacted JSONL trace to file (mode 0600)
@@ -106,6 +107,11 @@ Flags:
   --header "K: V"     HTTP header (repeatable)
   --update <tool>     Update only the named tool in mcp.lock (lock only)
   --format <fmt>      Output format: text, json, or sarif (verify, audit)
+  --config <path>     MCP client JSON config path (init only)
+  --bin <path>        Explicit mcpguard binary path (init only)
+  --lock              Create per-server lockfiles and wire --lock-file (init only)
+  --undo              Restore config from .mcpguard.bak (init only)
+  --dry-run           Preview config changes without writing (init only)
 
 Exit Codes:
   0  OK
@@ -196,8 +202,14 @@ func runWrap(args []string) int {
 		}
 	}()
 
+	explicitLock := flagWasSet(fs, "lock-file")
+	if !explicitLock {
+		if _, statErr := os.Stat(*lockFile); errors.Is(statErr, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "[mcpguard] warning: %s not found; schema pinning disabled until you run `mcpguard lock` or pass --lock-file\n", *lockFile)
+		}
+	}
 	lockMgr := lock.NewLockManager(*lockFile)
-	gate := transport.NewPolicyGate(lockMgr, flagWasSet(fs, "lock-file"), parseAllowlist(*allowlist))
+	gate := transport.NewPolicyGate(lockMgr, explicitLock, parseAllowlist(*allowlist))
 	opts := []transport.Option{
 		transport.WithClientOut(os.Stdout),
 		transport.WithStderrOut(os.Stderr),
@@ -644,9 +656,14 @@ func toolsListRequestJSON(id int, cursor string) []byte {
 func mergeToolsPages(pages [][]byte) ([]byte, error) {
 	merged := make([]interface{}, 0)
 	for _, page := range pages {
-		var msg map[string]interface{}
-		if err := json.Unmarshal(page, &msg); err != nil {
+		// Decode strictly so duplicate JSON keys are rejected and large numbers keep exact precision.
+		decoded, err := lock.DecodeStrictJSON(page)
+		if err != nil {
 			return nil, fmt.Errorf("parse tools/list page: %w", err)
+		}
+		msg, ok := decoded.(map[string]interface{})
+		if !ok {
+			return nil, errors.New("tools/list response must be a JSON object")
 		}
 		if errObj, hasErr := msg["error"]; hasErr && errObj != nil {
 			return nil, fmt.Errorf("server returned JSON-RPC error: %v", errObj)
@@ -661,13 +678,19 @@ func mergeToolsPages(pages [][]byte) ([]byte, error) {
 		}
 		merged = append(merged, tools...)
 	}
-	return json.Marshal(map[string]interface{}{
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(map[string]interface{}{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"result": map[string]interface{}{
 			"tools": merged,
 		},
-	})
+	}); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 func matchResponseID(line []byte, wantID int) (bool, error) {
@@ -806,7 +829,10 @@ func fetchToolsListHTTP(ctx context.Context, rawURL string, headers http.Header)
 		return nil, fmt.Errorf("unsupported URL scheme %q (expected http or https)", u.Scheme)
 	}
 
-	client := &http.Client{Timeout: defaultRPCTimeout}
+	client := &http.Client{
+		Timeout:       defaultRPCTimeout,
+		CheckRedirect: transport.SameOriginCheckRedirect(u),
+	}
 	redactor := redact.NewRedactor()
 	sessionID := ""
 

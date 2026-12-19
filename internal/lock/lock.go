@@ -74,8 +74,8 @@ func (m *LockManager) Path() string {
 	return m.path
 }
 
-// decodeStrictJSON decodes a single JSON value while rejecting duplicate object keys and trailing garbage.
-func decodeStrictJSON(data []byte) (interface{}, error) {
+// DecodeStrictJSON decodes a single JSON value while rejecting duplicate object keys and trailing garbage.
+func DecodeStrictJSON(data []byte) (interface{}, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 
@@ -243,7 +243,7 @@ func writeJCS(buf *bytes.Buffer, v interface{}) error {
 		if err := enc.Encode(val); err != nil {
 			return err
 		}
-		decoded, err := decodeStrictJSON(bytes.TrimSpace(tmp.Bytes()))
+		decoded, err := DecodeStrictJSON(bytes.TrimSpace(tmp.Bytes()))
 		if err != nil {
 			return err
 		}
@@ -375,7 +375,7 @@ func ExtractNextCursor(data []byte) string {
 
 // ExtractToolsFromResponse extracts and validates tool schemas from a tools/list JSON-RPC response.
 func ExtractToolsFromResponse(data []byte) ([]ToolSchema, error) {
-	decoded, err := decodeStrictJSON(data)
+	decoded, err := DecodeStrictJSON(data)
 	if err != nil {
 		return nil, fmt.Errorf("invalid JSON in tools/list response: %w", err)
 	}
@@ -467,7 +467,7 @@ func (m *LockManager) LoadLockFile() (*LockFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := decodeStrictJSON(data); err != nil {
+	if _, err := DecodeStrictJSON(data); err != nil {
 		return nil, fmt.Errorf("invalid lock file %q: %w", m.path, err)
 	}
 	var lockFile LockFile

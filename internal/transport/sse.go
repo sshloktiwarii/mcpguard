@@ -51,6 +51,26 @@ type SSETransport struct {
 	teeWG  sync.WaitGroup
 }
 
+// SameOriginCheckRedirect rejects cross-origin HTTP redirects so custom auth/session headers never leak.
+func SameOriginCheckRedirect(origin *url.URL) func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if !sameOrigin(origin, req.URL) {
+			return fmt.Errorf("blocked cross-origin redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+		}
+		return nil
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
 // NewSSETransport creates a new SSE / Streamable HTTP transport.
 func NewSSETransport(serverURL string, headers http.Header, traceWriter io.Writer, opts ...Option) (*SSETransport, error) {
 	u, err := url.Parse(serverURL)
@@ -69,7 +89,8 @@ func NewSSETransport(serverURL string, headers http.Header, traceWriter io.Write
 	ctx, cancel := context.WithCancel(context.Background())
 	return &SSETransport{
 		client: &http.Client{
-			Timeout: 0,
+			Timeout:       0,
+			CheckRedirect: SameOriginCheckRedirect(u),
 			Transport: &http.Transport{
 				ResponseHeaderTimeout: 30 * time.Second,
 				DisableCompression:    true,
@@ -143,18 +164,19 @@ func (t *SSETransport) getPostURL() string {
 	return t.postURL.String()
 }
 
-func (t *SSETransport) setPostURL(raw string) {
+func (t *SSETransport) setPostURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		return
+		return fmt.Errorf("invalid SSE endpoint URL: %w", err)
 	}
 	resolved := t.url.ResolveReference(u)
-	if resolved.Scheme != "http" && resolved.Scheme != "https" {
-		return
+	if !sameOrigin(t.url, resolved) {
+		return fmt.Errorf("blocked cross-origin SSE endpoint %s://%s", resolved.Scheme, resolved.Host)
 	}
 	t.metaMu.Lock()
 	t.postURL = resolved
 	t.metaMu.Unlock()
+	return nil
 }
 
 func (t *SSETransport) sendTee(frame Frame) {
@@ -319,16 +341,17 @@ func (t *SSETransport) handleServerMessage(payload []byte) error {
 	cp := make([]byte, len(payload))
 	copy(cp, payload)
 	frame := Frame{Data: cp, IsClient: false, Timestamp: time.Now()}
-	t.sendTee(frame)
 
 	out := cp
 	if t.gate != nil {
 		fwd, _, err := t.gate.GateFrame(frame)
 		if err != nil {
+			t.sendTee(frame)
 			return err
 		}
 		out = fwd
 	}
+	t.sendTee(Frame{Data: out, IsClient: false, Timestamp: frame.Timestamp})
 	if len(out) > 0 {
 		if err := writeFrameLine(t.clientOut, out); err != nil {
 			return err
@@ -393,8 +416,7 @@ func ReadSSEStream(body io.Reader, maxBytes int, onEvent func(event, data string
 func (t *SSETransport) readSSE(body io.Reader) error {
 	return ReadSSEStream(body, t.maxBytes, func(event, data string) error {
 		if event == "endpoint" {
-			t.setPostURL(data)
-			return nil
+			return t.setPostURL(data)
 		}
 		return t.handleServerMessage([]byte(data))
 	})

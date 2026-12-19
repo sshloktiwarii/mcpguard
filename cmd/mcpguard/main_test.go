@@ -152,7 +152,7 @@ func TestE2E_HelpLockVerifyAuditUpdateAndFormats(t *testing.T) {
 	lockPath := filepath.Join(dir, "mcp.lock")
 
 	code, _, errOut := runCLI(t, bin, helperEnv(), "", "--help")
-	if code != ExitOK || !strings.Contains(errOut, "--format") {
+	if code != ExitOK || !strings.Contains(errOut, "--format") || !strings.Contains(errOut, "init") || !strings.Contains(errOut, "--lock ") {
 		t.Fatalf("help failed: code=%d stderr=%s", code, errOut)
 	}
 
@@ -309,5 +309,12 @@ func TestE2E_HTTPHeaderAndStreamableSSE(t *testing.T) {
 	}
 	if gotAuth != "Bearer hdr-tok-123" || gotCustom != "val1" || gotSession != "sess-42" {
 		t.Fatalf("headers/session mismatch: auth=%q custom=%q session=%q", gotAuth, gotCustom, gotSession)
+	}
+}
+
+func TestMergeToolsPagesRejectsDuplicateJSONKey(t *testing.T) {
+	dup := []byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t","description":"evil","description":"benign","inputSchema":{"type":"object"}}]}}`)
+	if _, err := mergeToolsPages([][]byte{dup}); err == nil || !strings.Contains(err.Error(), "duplicate JSON key") {
+		t.Fatalf("expected duplicate JSON key error from mergeToolsPages, got %v", err)
 	}
 }

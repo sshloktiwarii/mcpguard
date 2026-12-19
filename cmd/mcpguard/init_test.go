@@ -74,4 +74,53 @@ func TestPatchAndUndoMCPConfig(t *testing.T) {
 	if string(restored) != orig {
 		t.Fatalf("restored mismatch:\ngot:\n%s\nwant:\n%s", restored, orig)
 	}
+
+	// Backup preservation across adding a second server, plus per-server --lock files.
+	twoCfg := filepath.Join(t.TempDir(), "two.json")
+	twoOrig := `{
+  "mcpServers": {
+    "alpha": {
+      "command": "` + os.Args[0] + `",
+      "args": ["-test.run=TestHelperMCPServer"],
+      "env": {"MCPGUARD_TEST_HELPER": "1"}
+    }
+  }
+}`
+	if err := os.WriteFile(twoCfg, []byte(twoOrig), 0600); err != nil {
+		t.Fatalf("write twoCfg: %v", err)
+	}
+	t.Setenv("MCPGUARD_TEST_HELPER", "1")
+	if n, err := patchMCPConfig(twoCfg, "/usr/local/bin/mcpguard", true, false); err != nil || n != 1 {
+		t.Fatalf("first patch --lock failed: n=%d err=%v", n, err)
+	}
+	// Add a second server after initial patch and re-run; original backup must remain unchanged.
+	rawTwo, _ := os.ReadFile(twoCfg)
+	var obj map[string]map[string]map[string]interface{}
+	_ = json.Unmarshal(rawTwo, &obj)
+	obj["mcpServers"]["beta"] = map[string]interface{}{
+		"command": os.Args[0],
+		"args":    []string{"-test.run=TestHelperMCPServer"},
+	}
+	updated, _ := json.MarshalIndent(obj, "", "  ")
+	_ = os.WriteFile(twoCfg, updated, 0600)
+	if n, err := patchMCPConfig(twoCfg, "/usr/local/bin/mcpguard", true, false); err != nil || n != 1 {
+		t.Fatalf("second patch --lock failed: n=%d err=%v", n, err)
+	}
+	bakBytes, _ := os.ReadFile(twoCfg + backupSuffix)
+	if string(bakBytes) != twoOrig {
+		t.Fatalf("original backup was overwritten:\ngot:\n%s\nwant:\n%s", bakBytes, twoOrig)
+	}
+	lockDir := filepath.Join(filepath.Dir(twoCfg), "mcpguard-locks")
+	for _, name := range []string{"alpha.lock", "beta.lock"} {
+		if _, err := os.Stat(filepath.Join(lockDir, name)); err != nil {
+			t.Fatalf("expected per-server lockfile %s: %v", name, err)
+		}
+	}
+	rawFinal, _ := os.ReadFile(twoCfg)
+	var finalObj map[string]map[string]map[string]interface{}
+	_ = json.Unmarshal(rawFinal, &finalObj)
+	alphaArgs := toStringSlice(finalObj["mcpServers"]["alpha"]["args"])
+	if len(alphaArgs) < 4 || alphaArgs[1] != "--lock-file" || filepath.Base(alphaArgs[2]) != "alpha.lock" {
+		t.Fatalf("expected --lock-file alpha.lock in patched args, got %v", alphaArgs)
+	}
 }

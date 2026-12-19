@@ -9,6 +9,8 @@ Single-binary, zero-egress Go proxy that sits on the Model Context Protocol (MCP
 
 ## Install / Build
 
+Download static release binaries (macOS, Linux, Windows, `amd64`/`arm64`) from [GitHub Releases](https://github.com/sshloktiwarii/mcpguard/releases), or build from source:
+
 ```bash
 go build -o mcpguard ./cmd/mcpguard
 ```
@@ -16,7 +18,7 @@ go build -o mcpguard ./cmd/mcpguard
 ## Quickstart
 
 ```bash
-# Audit startup token cost (with optional lockfile status and JSON/SARIF output)
+# Audit startup token cost (always exits 0; use verify to gate CI)
 mcpguard audit --lock-file mcp.lock -- python -m my_mcp_server
 mcpguard audit --format json --lock-file mcp.lock -- python -m my_mcp_server
 
@@ -29,7 +31,8 @@ mcpguard verify --format sarif --header "Authorization: Bearer $TOKEN" --url htt
 
 # Auto-wrap Claude Desktop, Cursor, or VS Code MCP configs (with .mcpguard.bak backup)
 mcpguard init --dry-run
-mcpguard init
+mcpguard init --lock
+mcpguard init --bin /usr/local/bin/mcpguard --config ~/.cursor/mcp.json
 mcpguard init --undo
 
 # Transparent 2-way proxy (stdio or SSE/Streamable HTTP)

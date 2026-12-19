@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 )
 
 const backupSuffix = ".mcpguard.bak"
@@ -109,9 +111,20 @@ func patchMCPConfig(path, mcpguardPath string, doLock, dryRun bool) (int, error)
 		return 0, errors.New("config has no mcpServers or servers object")
 	}
 
+	names := make([]string, 0, len(servers))
+	for name := range servers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	lockDir := filepath.Join(filepath.Dir(path), "mcpguard-locks")
+	if abs, err := filepath.Abs(lockDir); err == nil {
+		lockDir = abs
+	}
+
 	wrapped := 0
-	for name, entry := range servers {
-		srv, ok := entry.(map[string]interface{})
+	for _, name := range names {
+		srv, ok := servers[name].(map[string]interface{})
 		if !ok {
 			continue
 		}
@@ -120,29 +133,40 @@ func patchMCPConfig(path, mcpguardPath string, doLock, dryRun bool) (int, error)
 			continue
 		}
 		origArgs := toStringSlice(srv["args"])
-		newArgs := make([]string, 0, len(origArgs)+3)
-		newArgs = append(newArgs, "wrap", "--", cmd)
+		newArgs := make([]string, 0, len(origArgs)+5)
+		newArgs = append(newArgs, "wrap")
+
+		if doLock {
+			serverLock := filepath.Join(lockDir, sanitizeLockName(name)+".lock")
+			if !dryRun {
+				if err := os.MkdirAll(lockDir, 0700); err != nil {
+					return wrapped, fmt.Errorf("create lock dir %s: %w", lockDir, err)
+				}
+				lockArgs := append([]string{"--lock-file", serverLock, "--", cmd}, origArgs...)
+				if code := runLock(lockArgs); code != ExitOK {
+					return wrapped, fmt.Errorf("lock server %q exited with code %d", name, code)
+				}
+			}
+			newArgs = append(newArgs, "--lock-file", serverLock)
+		}
+
+		newArgs = append(newArgs, "--", cmd)
 		newArgs = append(newArgs, origArgs...)
 
 		srv["command"] = mcpguardPath
 		srv["args"] = newArgs
 		wrapped++
-
-		if doLock && !dryRun {
-			lockArgs := append([]string{"lock", "--"}, cmd)
-			lockArgs = append(lockArgs, origArgs...)
-			if code := runLock(lockArgs[1:]); code != ExitOK {
-				return wrapped, fmt.Errorf("lock server %q exited with code %d", name, code)
-			}
-		}
 	}
 
 	if dryRun || wrapped == 0 {
 		return wrapped, nil
 	}
 
-	if err := os.WriteFile(path+backupSuffix, raw, 0600); err != nil {
-		return 0, fmt.Errorf("write backup: %w", err)
+	// Preserve the original unwrapped backup on subsequent runs after adding new servers.
+	if _, err := os.Stat(path + backupSuffix); errors.Is(err, os.ErrNotExist) {
+		if err := os.WriteFile(path+backupSuffix, raw, 0600); err != nil {
+			return 0, fmt.Errorf("write backup: %w", err)
+		}
 	}
 
 	var buf bytes.Buffer
@@ -154,6 +178,21 @@ func patchMCPConfig(path, mcpguardPath string, doLock, dryRun bool) (int, error)
 	}
 
 	return wrapped, writeAtomic(path, buf.Bytes(), 0600)
+}
+
+func sanitizeLockName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "server"
+	}
+	return b.String()
 }
 
 func restoreMCPConfig(path string, dryRun bool) error {

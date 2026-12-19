@@ -335,9 +335,19 @@ func (tr *IDTracker) recordOne(obj map[string]interface{}) {
 	defer tr.mu.Unlock()
 	if _, exists := tr.m[idKey]; !exists {
 		if len(tr.order) >= tr.max {
-			oldest := tr.order[0]
-			tr.order = tr.order[1:]
-			delete(tr.m, oldest)
+			// Prefer evicting non-tools/list entries so pending schema checks cannot be dropped under burst.
+			evictIdx := -1
+			for i, k := range tr.order {
+				if tr.m[k].Method != "tools/list" {
+					evictIdx = i
+					break
+				}
+			}
+			if evictIdx >= 0 {
+				oldest := tr.order[evictIdx]
+				tr.order = append(tr.order[:evictIdx], tr.order[evictIdx+1:]...)
+				delete(tr.m, oldest)
+			}
 		}
 		tr.order = append(tr.order, idKey)
 	}
@@ -436,12 +446,16 @@ func (g *PolicyGate) Telemetry() []ToolStats {
 	return g.tracker.TelemetrySnapshot()
 }
 
-// PolicyGate correlates id->method, verifies mcp.lock on tools/list, and enforces --allow on both tools/list and tools/call.
+// PolicyGate correlates id->method, verifies mcp.lock on tools/list (including paginated responses),
+// and enforces --allow on both tools/list and tools/call.
 type PolicyGate struct {
-	tracker      *IDTracker
-	lockMgr      *lock.LockManager
-	explicitLock bool
-	allowlist    []string
+	tracker       *IDTracker
+	lockMgr       *lock.LockManager
+	explicitLock  bool
+	allowlist     []string
+	pageMu        sync.Mutex
+	paginating    bool
+	seenPageTools map[string]struct{}
 }
 
 // NewPolicyGate builds an inline policy gate. When explicitLock is false and mcp.lock does not exist,
@@ -607,12 +621,8 @@ func (g *PolicyGate) gateServerOne(raw []byte, obj map[string]interface{}) ([]by
 			}
 		}
 		if shouldVerify {
-			res, err := g.lockMgr.VerifyDetailed(raw)
-			if err != nil {
+			if err := g.verifyToolsPage(raw); err != nil {
 				return nil, &DriftError{Message: err.Error()}
-			}
-			if !res.Passed {
-				return nil, &DriftError{Message: res.Message}
 			}
 		}
 	}
@@ -625,6 +635,84 @@ func (g *PolicyGate) gateServerOne(raw []byte, obj map[string]interface{}) ([]by
 		return filtered, nil
 	}
 	return raw, nil
+}
+
+func (g *PolicyGate) verifyToolsPage(raw []byte) error {
+	nextCursor := lock.ExtractNextCursor(raw)
+
+	g.pageMu.Lock()
+	defer g.pageMu.Unlock()
+
+	if nextCursor == "" && !g.paginating {
+		res, err := g.lockMgr.VerifyDetailed(raw)
+		if err != nil {
+			return err
+		}
+		if !res.Passed {
+			return fmt.Errorf("%s", res.Message)
+		}
+		return nil
+	}
+
+	// Paginated tools/list: verify every tool on each page against mcp.lock, then confirm no pinned tool is missing on the final page.
+	schemas, err := lock.ExtractToolsFromResponse(raw)
+	if err != nil {
+		return err
+	}
+	lf, err := g.lockMgr.LoadLockFile()
+	if err != nil {
+		return err
+	}
+	if len(lf.Tools) == 0 {
+		return fmt.Errorf("lock file %q has no tool entries; refusing to fail open", g.lockMgr.Path())
+	}
+	pinned := make(map[string]string, len(lf.Tools))
+	for _, e := range lf.Tools {
+		pinned[e.Name] = e.Hash
+	}
+
+	if !g.paginating {
+		g.seenPageTools = make(map[string]struct{}, len(lf.Tools))
+		g.paginating = true
+	}
+
+	for _, s := range schemas {
+		if _, dup := g.seenPageTools[s.Name]; dup {
+			g.paginating = false
+			g.seenPageTools = nil
+			return fmt.Errorf("duplicate tool name %q across paginated tools/list", s.Name)
+		}
+		wantHash, exists := pinned[s.Name]
+		if !exists {
+			g.paginating = false
+			g.seenPageTools = nil
+			return fmt.Errorf("tool %q added (not in lock file)", s.Name)
+		}
+		gotHash, err := lock.HashToolSchema(s)
+		if err != nil {
+			g.paginating = false
+			g.seenPageTools = nil
+			return err
+		}
+		if gotHash != wantHash {
+			g.paginating = false
+			g.seenPageTools = nil
+			return fmt.Errorf("tool %q modified (hash mismatch)", s.Name)
+		}
+		g.seenPageTools[s.Name] = struct{}{}
+	}
+
+	if nextCursor == "" {
+		seen := g.seenPageTools
+		g.paginating = false
+		g.seenPageTools = nil
+		for name := range pinned {
+			if _, ok := seen[name]; !ok {
+				return fmt.Errorf("tool %q removed (missing across paginated tools/list)", name)
+			}
+		}
+	}
+	return nil
 }
 
 func jsonRPCError(id interface{}, code int, message string) []byte {
@@ -889,12 +977,11 @@ func (t *StdioTransport) readLoop() {
 			cp := make([]byte, len(line))
 			copy(cp, line)
 			frame := Frame{Data: cp, IsClient: false, Timestamp: time.Now()}
-			t.sendTee(frame)
-
 			out := cp
 			if t.gate != nil {
 				fwd, _, gateErr := t.gate.GateFrame(frame)
 				if gateErr != nil {
+					t.sendTee(frame)
 					t.setErr(gateErr)
 					if proc := t.cmd.Process(); proc != nil {
 						_ = proc.Kill()
@@ -903,6 +990,7 @@ func (t *StdioTransport) readLoop() {
 				}
 				out = fwd
 			}
+			t.sendTee(Frame{Data: out, IsClient: false, Timestamp: frame.Timestamp})
 
 			if len(out) > 0 {
 				if writeErr := writeFrameLine(t.clientOut, out); writeErr != nil {

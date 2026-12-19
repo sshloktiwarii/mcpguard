@@ -31,6 +31,7 @@ func NewRedactor() *Redactor {
 	return &Redactor{
 		sensitiveKeys: map[string]bool{
 			"authorization":        true,
+			"auth":                 true,
 			"proxy_authorization":  true,
 			"www_authenticate":     true,
 			"proxy_authenticate":   true,
@@ -109,18 +110,39 @@ func NewRedactor() *Redactor {
 		},
 		pemBlockRegex:   regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
 		pemStartRegex:   regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*`),
-		tokenRegex:      regexp.MustCompile(`(?:eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|sk-(?:proj-|ant-|svcacct-)?[A-Za-z0-9_-]{20,}|[rs]k_(?:live|test)_[A-Za-z0-9]{16,}|(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,})|glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})`),
+		tokenRegex:      regexp.MustCompile(`(?:eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?|sk-(?:proj-|ant-|svcacct-)?[A-Za-z0-9_-]{20,}|[rs]k_(?:live|test)_[A-Za-z0-9]{16,}|(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{22,})|glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|dop_v1_[a-f0-9]{64}|sntrys_[A-Za-z0-9_=-]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{20,}|AC[a-f0-9]{32}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})`),
 		authHeaderRegex: regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}`),
-		urlRegex:        regexp.MustCompile(`(?:https?|wss?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp)://[^\s"'<>\\` + "`" + `]+`),
+		urlRegex:        regexp.MustCompile(`(?i)(?:https?|wss?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqp)://[^\s"'<>\\` + "`" + `]+`),
 		malformedUserRe: regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@`),
-		kvInlineRegex:   regexp.MustCompile(`(?i)\b(authorization|proxy[-_]authorization|www[-_]authenticate|cookie|set[-_]cookie|x[-_]api[-_]key|x[-_]auth[-_]token|x[-_]access[-_]token|x[-_]csrf[-_]token|access[-_]token|refresh[-_]token|id[-_]token|client[-_]secret|code[-_]verifier|private[-_]key|api[-_]key|session[-_]id|password|passwd|passphrase|secret|token)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s&,;}\]]+)`),
+		kvInlineRegex:   regexp.MustCompile(`(?i)\b(authorization|proxy[-_]authorization|www[-_]authenticate|cookie|set[-_]cookie|x[-_]api[-_]key|x[-_]auth[-_]token|x[-_]access[-_]token|x[-_]csrf[-_]token|access[-_]token|refresh[-_]token|id[-_]token|client[-_]secret|code[-_]verifier|private[-_]key|api[-_]key|session[-_]id|password|passwd|passphrase|secret|token)["']?\s*([:=])\s*("[^"]*"|'[^']*'|[^\s&,;}\]]+)`),
 		entropyRegex:    regexp.MustCompile(`[A-Za-z0-9+/_-]{32,}={0,2}`),
 		hexOnlyRegex:    regexp.MustCompile(`^[0-9a-fA-F]{32,}$`),
 	}
 }
 
 func normalizeKey(key string) string {
-	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(key)), "-", "_")
+	trimmed := strings.TrimSpace(key)
+	var b strings.Builder
+	b.Grow(len(trimmed) + 4)
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c == '-' {
+			b.WriteByte('_')
+			continue
+		}
+		if c >= 'A' && c <= 'Z' {
+			if i > 0 {
+				prev := trimmed[i-1]
+				if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') {
+					b.WriteByte('_')
+				}
+			}
+			b.WriteByte(c + ('a' - 'A'))
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 // Redact scrubs secrets from JSON objects, JSON-RPC batch arrays, embedded JSON strings, URLs, and raw text.
