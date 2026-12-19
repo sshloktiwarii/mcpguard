@@ -8,11 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
-	"strings"
+	"sort"
 	"sync"
 	"time"
 
@@ -223,12 +221,36 @@ func ReadLineBounded(r *bufio.Reader, maxBytes int) ([]byte, error) {
 	return bytes.TrimRight(out, "\r\n"), nil
 }
 
-// IDTracker correlates JSON-RPC request IDs to method names with a bounded FIFO map.
+// TrackedCall stores the outbound request metadata needed for gating and latency telemetry.
+type TrackedCall struct {
+	Method    string
+	Tool      string
+	StartTime time.Time
+}
+
+// ToolStats holds per-tool call count, error count, and latency percentiles (ms).
+type ToolStats struct {
+	Tool   string  `json:"tool"`
+	Calls  int     `json:"calls"`
+	Errors int     `json:"errors"`
+	P50Ms  float64 `json:"p50Ms"`
+	P95Ms  float64 `json:"p95Ms"`
+	P99Ms  float64 `json:"p99Ms"`
+}
+
+type rawToolStats struct {
+	calls     int
+	errors    int
+	latencies []time.Duration
+}
+
+// IDTracker correlates JSON-RPC request IDs to method/tool metadata and tracks per-tool latency.
 type IDTracker struct {
 	mu    sync.Mutex
 	max   int
 	order []string
-	m     map[string]string
+	m     map[string]TrackedCall
+	stats map[string]*rawToolStats
 }
 
 // NewIDTracker creates a bounded IDTracker.
@@ -237,8 +259,9 @@ func NewIDTracker(maxEntries int) *IDTracker {
 		maxEntries = DefaultMaxTrackedIDs
 	}
 	return &IDTracker{
-		max: maxEntries,
-		m:   make(map[string]string),
+		max:   maxEntries,
+		m:     make(map[string]TrackedCall),
+		stats: make(map[string]*rawToolStats),
 	}
 }
 
@@ -301,6 +324,13 @@ func (tr *IDTracker) recordOne(obj map[string]interface{}) {
 		return
 	}
 
+	tool := ""
+	if method == "tools/call" {
+		if params, ok := obj["params"].(map[string]interface{}); ok {
+			tool, _ = params["name"].(string)
+		}
+	}
+
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	if _, exists := tr.m[idKey]; !exists {
@@ -311,22 +341,95 @@ func (tr *IDTracker) recordOne(obj map[string]interface{}) {
 		}
 		tr.order = append(tr.order, idKey)
 	}
-	tr.m[idKey] = method
+	tr.m[idKey] = TrackedCall{Method: method, Tool: tool, StartTime: time.Now()}
 }
 
 // Pop returns and removes the correlated method for a JSON-RPC response id.
 func (tr *IDTracker) Pop(rawID interface{}) (string, bool) {
+	call, ok := tr.PopEntry(rawID, false)
+	return call.Method, ok
+}
+
+// PopEntry removes the correlated TrackedCall and records per-tool latency/error telemetry.
+func (tr *IDTracker) PopEntry(rawID interface{}, isErr bool) (TrackedCall, bool) {
 	idKey, ok := canonicalID(rawID)
 	if !ok {
-		return "", false
+		return TrackedCall{}, false
 	}
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	method, exists := tr.m[idKey]
-	if exists {
-		delete(tr.m, idKey)
+	call, exists := tr.m[idKey]
+	if !exists {
+		return TrackedCall{}, false
 	}
-	return method, exists
+	delete(tr.m, idKey)
+
+	statKey := call.Method
+	if call.Tool != "" {
+		statKey = call.Tool
+	}
+	st, ok := tr.stats[statKey]
+	if !ok {
+		st = &rawToolStats{}
+		tr.stats[statKey] = st
+	}
+	st.calls++
+	if isErr {
+		st.errors++
+	}
+	const maxSamples = 1024
+	if len(st.latencies) < maxSamples {
+		st.latencies = append(st.latencies, time.Since(call.StartTime))
+	}
+	return call, true
+}
+
+// TelemetrySnapshot returns sorted per-tool call counts, error counts, and p50/p95/p99 latencies in ms.
+func (tr *IDTracker) TelemetrySnapshot() []ToolStats {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+
+	keys := make([]string, 0, len(tr.stats))
+	for k := range tr.stats {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := make([]ToolStats, 0, len(keys))
+	for _, k := range keys {
+		st := tr.stats[k]
+		var p50, p95, p99 float64
+		if len(st.latencies) > 0 {
+			cp := make([]time.Duration, len(st.latencies))
+			copy(cp, st.latencies)
+			sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+			p50 = percentileMs(cp, 0.50)
+			p95 = percentileMs(cp, 0.95)
+			p99 = percentileMs(cp, 0.99)
+		}
+		out = append(out, ToolStats{
+			Tool:   k,
+			Calls:  st.calls,
+			Errors: st.errors,
+			P50Ms:  p50,
+			P95Ms:  p95,
+			P99Ms:  p99,
+		})
+	}
+	return out
+}
+
+func percentileMs(sorted []time.Duration, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(float64(len(sorted)-1) * p)
+	return float64(sorted[idx]) / float64(time.Millisecond)
+}
+
+// Telemetry returns the policy gate's per-tool latency and error snapshot.
+func (g *PolicyGate) Telemetry() []ToolStats {
+	return g.tracker.TelemetrySnapshot()
 }
 
 // PolicyGate correlates id->method, verifies mcp.lock on tools/list, and enforces --allow on both tools/list and tools/call.
@@ -482,8 +585,9 @@ func (g *PolicyGate) gateServerOne(raw []byte, obj map[string]interface{}) ([]by
 	if !hasID || id == nil {
 		return raw, nil
 	}
-	method, tracked := g.tracker.Pop(id)
-	if !tracked || method != "tools/list" {
+	_, isErr := obj["error"]
+	call, tracked := g.tracker.PopEntry(id, isErr && obj["error"] != nil)
+	if !tracked || call.Method != "tools/list" {
 		return raw, nil
 	}
 	if _, hasResult := obj["result"]; !hasResult {
@@ -846,431 +950,3 @@ func (t *StdioTransport) teeLoop() {
 	}
 }
 
-// SSETransport handles legacy SSE and Streamable HTTP MCP servers with inline policy gating.
-type SSETransport struct {
-	client      *http.Client
-	url         *url.URL
-	postURL     *url.URL
-	sessionID   string
-	headers     http.Header
-	clientOut   *LockedWriter
-	traceWriter *LockedWriter
-	gate        FrameGate
-	observers   []FrameObserver
-	redactor    *redact.Redactor
-	maxBytes    int
-	emitFrames  bool
-
-	frames     chan Frame
-	teeFrames  chan Frame
-	framesDone chan struct{}
-	done       chan struct{}
-
-	metaMu   sync.RWMutex
-	bodyMu   sync.Mutex
-	sseBody  io.Closer
-	closedMu sync.RWMutex
-	closed   bool
-	errMu    sync.Mutex
-	fatalErr error
-
-	ctx    context.Context
-	cancel context.CancelFunc
-	once   sync.Once
-	prodWG sync.WaitGroup
-	teeWG  sync.WaitGroup
-}
-
-// NewSSETransport creates a new SSE / Streamable HTTP transport.
-func NewSSETransport(serverURL string, headers http.Header, traceWriter io.Writer, opts ...Option) (*SSETransport, error) {
-	u, err := url.Parse(serverURL)
-	if err != nil {
-		return nil, fmt.Errorf("parse URL: %w", err)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("unsupported URL scheme %q (expected http or https)", u.Scheme)
-	}
-	cfg := defaultConfig()
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	return &SSETransport{
-		client: &http.Client{
-			Timeout: 0,
-			Transport: &http.Transport{
-				ResponseHeaderTimeout: 30 * time.Second,
-				DisableCompression:    true,
-			},
-		},
-		url:         u,
-		postURL:     u,
-		headers:     cloneHeaders(headers),
-		clientOut:   NewLockedWriter(cfg.clientOut),
-		traceWriter: NewLockedWriter(traceWriter),
-		gate:        cfg.gate,
-		observers:   cfg.observers,
-		redactor:    cfg.redactor,
-		maxBytes:    cfg.maxFrameBytes,
-		emitFrames:  cfg.emitFrames,
-		frames:      make(chan Frame, 100),
-		teeFrames:   make(chan Frame, 100),
-		framesDone:  make(chan struct{}),
-		done:        make(chan struct{}),
-		ctx:         ctx,
-		cancel:      cancel,
-	}, nil
-}
-
-func cloneHeaders(src http.Header) http.Header {
-	dst := make(http.Header, len(src)+2)
-	for k, vals := range src {
-		cp := make([]string, len(vals))
-		copy(cp, vals)
-		dst[k] = cp
-	}
-	return dst
-}
-
-func (t *SSETransport) setErr(err error) {
-	if err == nil {
-		return
-	}
-	t.errMu.Lock()
-	if t.fatalErr == nil {
-		t.fatalErr = err
-	}
-	t.errMu.Unlock()
-}
-
-// Err returns the first fatal transport or policy error.
-func (t *SSETransport) Err() error {
-	t.errMu.Lock()
-	defer t.errMu.Unlock()
-	return t.fatalErr
-}
-
-// Done closes when the SSE stream terminates.
-func (t *SSETransport) Done() <-chan struct{} {
-	return t.done
-}
-
-func (t *SSETransport) buildHeaders() http.Header {
-	h := cloneHeaders(t.headers)
-	t.metaMu.RLock()
-	if t.sessionID != "" && h.Get("Mcp-Session-Id") == "" {
-		h.Set("Mcp-Session-Id", t.sessionID)
-	}
-	t.metaMu.RUnlock()
-	return h
-}
-
-func (t *SSETransport) getPostURL() string {
-	t.metaMu.RLock()
-	defer t.metaMu.RUnlock()
-	return t.postURL.String()
-}
-
-func (t *SSETransport) setPostURL(raw string) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return
-	}
-	resolved := t.url.ResolveReference(u)
-	if resolved.Scheme != "http" && resolved.Scheme != "https" {
-		return
-	}
-	t.metaMu.Lock()
-	t.postURL = resolved
-	t.metaMu.Unlock()
-}
-
-func (t *SSETransport) sendTee(frame Frame) {
-	t.closedMu.RLock()
-	if t.closed {
-		t.closedMu.RUnlock()
-		return
-	}
-	t.teeFrames <- frame
-	t.closedMu.RUnlock()
-}
-
-// Start opens the SSE GET stream and starts tee processing.
-func (t *SSETransport) Start(ctx context.Context) error {
-	reqCtx, reqCancel := context.WithCancel(t.ctx)
-	go func() {
-		select {
-		case <-ctx.Done():
-			reqCancel()
-		case <-t.ctx.Done():
-			reqCancel()
-		}
-	}()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, t.url.String(), nil)
-	if err != nil {
-		reqCancel()
-		return fmt.Errorf("create SSE GET request: %w", err)
-	}
-	req.Header = t.buildHeaders()
-	req.Header.Set("Accept", "text/event-stream")
-
-	resp, err := t.client.Do(req)
-	if err != nil {
-		reqCancel()
-		return fmt.Errorf("connect to SSE endpoint: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		reqCancel()
-		return fmt.Errorf("SSE connection failed: %s", resp.Status)
-	}
-	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
-		t.metaMu.Lock()
-		t.sessionID = sid
-		t.metaMu.Unlock()
-	}
-
-	t.bodyMu.Lock()
-	t.sseBody = resp.Body
-	t.bodyMu.Unlock()
-
-	t.teeWG.Add(1)
-	go t.teeLoop()
-
-	t.prodWG.Add(1)
-	go func() {
-		defer t.prodWG.Done()
-		defer close(t.done)
-		defer resp.Body.Close()
-		defer reqCancel()
-		if err := t.readSSE(resp.Body); err != nil && t.ctx.Err() == nil && ctx.Err() == nil {
-			t.setErr(err)
-		}
-	}()
-
-	return nil
-}
-
-// Write gates and POSTs a JSON-RPC frame, streaming SSE responses or reading bounded JSON bodies.
-func (t *SSETransport) Write(data []byte) (int, error) {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 {
-		return len(data), nil
-	}
-	cp := make([]byte, len(trimmed))
-	copy(cp, trimmed)
-
-	frame := Frame{Data: cp, IsClient: true, Timestamp: time.Now()}
-	t.sendTee(frame)
-
-	if t.gate != nil {
-		forward, reject, err := t.gate.GateFrame(frame)
-		if err != nil {
-			t.setErr(err)
-			return 0, err
-		}
-		if len(reject) > 0 {
-			_ = writeFrameLine(t.clientOut, reject)
-			t.sendTee(Frame{Data: append([]byte(nil), reject...), IsClient: false, Timestamp: time.Now()})
-		}
-		if len(forward) == 0 {
-			return len(data), nil
-		}
-		cp = forward
-	}
-
-	req, err := http.NewRequestWithContext(t.ctx, http.MethodPost, t.getPostURL(), bytes.NewReader(cp))
-	if err != nil {
-		return 0, fmt.Errorf("create POST request: %w", err)
-	}
-	req.Header = t.buildHeaders()
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-
-	resp, err := t.client.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("POST request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
-		t.metaMu.Lock()
-		t.sessionID = sid
-		t.metaMu.Unlock()
-	}
-
-	if resp.StatusCode >= 400 {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return 0, fmt.Errorf("POST failed: %s: %s", resp.Status, t.redactor.Redact(snippet))
-	}
-	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
-		return len(data), nil
-	}
-
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if strings.Contains(ct, "text/event-stream") {
-		if err := t.readSSE(resp.Body); err != nil {
-			t.setErr(err)
-			return 0, err
-		}
-		return len(data), nil
-	}
-
-	body, err := ReadBoundedBody(resp.Body, t.maxBytes)
-	if err != nil {
-		t.setErr(err)
-		return 0, err
-	}
-	if len(bytes.TrimSpace(body)) > 0 {
-		if err := t.handleServerMessage(body); err != nil {
-			t.setErr(err)
-			return 0, err
-		}
-	}
-	return len(data), nil
-}
-
-// ReadBoundedBody reads at most maxBytes from r, failing closed if more bytes exist.
-func ReadBoundedBody(r io.Reader, maxBytes int) ([]byte, error) {
-	body, err := io.ReadAll(io.LimitReader(r, int64(maxBytes)+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(body) > maxBytes {
-		return nil, ErrFrameTooLarge
-	}
-	return body, nil
-}
-
-func (t *SSETransport) handleServerMessage(payload []byte) error {
-	cp := make([]byte, len(payload))
-	copy(cp, payload)
-	frame := Frame{Data: cp, IsClient: false, Timestamp: time.Now()}
-	t.sendTee(frame)
-
-	out := cp
-	if t.gate != nil {
-		fwd, _, err := t.gate.GateFrame(frame)
-		if err != nil {
-			return err
-		}
-		out = fwd
-	}
-	if len(out) > 0 {
-		if err := writeFrameLine(t.clientOut, out); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// ReadSSEStream parses SSE events (supporting event: types, data: with/without space, and multi-line data:).
-func ReadSSEStream(body io.Reader, maxBytes int, onEvent func(event, data string) error) error {
-	reader := bufio.NewReaderSize(body, 64*1024)
-	var eventName string
-	var dataLines []string
-	dataSize := 0
-
-	dispatch := func() error {
-		if len(dataLines) == 0 {
-			eventName = ""
-			return nil
-		}
-		joined := strings.Join(dataLines, "\n")
-		ev := eventName
-		eventName = ""
-		dataLines = dataLines[:0]
-		dataSize = 0
-		return onEvent(ev, joined)
-	}
-
-	for {
-		lineBytes, err := ReadLineBounded(reader, maxBytes)
-		if len(lineBytes) == 0 && err == nil {
-			if cbErr := dispatch(); cbErr != nil {
-				return cbErr
-			}
-			continue
-		}
-		if len(lineBytes) > 0 {
-			line := string(lineBytes)
-			switch {
-			case strings.HasPrefix(line, ":"):
-				// SSE keepalive comment.
-			case strings.HasPrefix(line, "event:"):
-				eventName = strings.TrimPrefix(strings.TrimPrefix(line, "event:"), " ")
-			case strings.HasPrefix(line, "data:"):
-				d := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
-				dataSize += len(d) + 1
-				if dataSize > maxBytes {
-					return ErrFrameTooLarge
-				}
-				dataLines = append(dataLines, d)
-			}
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return dispatch()
-			}
-			return err
-		}
-	}
-}
-
-func (t *SSETransport) readSSE(body io.Reader) error {
-	return ReadSSEStream(body, t.maxBytes, func(event, data string) error {
-		if event == "endpoint" {
-			t.setPostURL(data)
-			return nil
-		}
-		return t.handleServerMessage([]byte(data))
-	})
-}
-
-func (t *SSETransport) teeLoop() {
-	defer t.teeWG.Done()
-	for frame := range t.teeFrames {
-		writeTrace(t.traceWriter, t.redactor, frame.Data)
-		for _, obs := range t.observers {
-			obs.ObserveFrame(frame)
-		}
-		if t.emitFrames {
-			select {
-			case t.frames <- frame:
-			case <-t.framesDone:
-			}
-		}
-	}
-}
-
-// Frames returns the read-only frame channel.
-func (t *SSETransport) Frames() <-chan Frame {
-	return t.frames
-}
-
-// Close shuts down the SSE transport cleanly without send-on-closed-channel panics.
-func (t *SSETransport) Close() error {
-	t.once.Do(func() {
-		t.closedMu.Lock()
-		t.closed = true
-		t.closedMu.Unlock()
-
-		close(t.framesDone)
-		t.cancel()
-
-		t.bodyMu.Lock()
-		if t.sseBody != nil {
-			_ = t.sseBody.Close()
-		}
-		t.bodyMu.Unlock()
-
-		t.prodWG.Wait()
-		close(t.teeFrames)
-		t.teeWG.Wait()
-		close(t.frames)
-	})
-	return t.Err()
-}

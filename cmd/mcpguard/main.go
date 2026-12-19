@@ -73,6 +73,8 @@ func main() {
 		os.Exit(runVerify(args))
 	case "audit":
 		os.Exit(runAudit(args))
+	case "init":
+		os.Exit(runInit(args))
 	case "help", "-h", "--help":
 		printUsage()
 		os.Exit(ExitOK)

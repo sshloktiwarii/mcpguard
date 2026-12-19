@@ -27,8 +27,42 @@ mcpguard lock --update read_file -- python -m my_mcp_server
 # CI drift gate (fails closed on missing/empty lockfile or any mutation)
 mcpguard verify --format sarif --header "Authorization: Bearer $TOKEN" --url https://api.example.com/mcp
 
+# Auto-wrap Claude Desktop, Cursor, or VS Code MCP configs (with .mcpguard.bak backup)
+mcpguard init --dry-run
+mcpguard init
+mcpguard init --undo
+
 # Transparent 2-way proxy (stdio or SSE/Streamable HTTP)
 mcpguard wrap --allow read_file,search --lock-file mcp.lock --trace trace.jsonl -- python -m my_mcp_server
+```
+
+## Real Output
+
+`mcpguard audit -- npx -y @modelcontextprotocol/server-filesystem /tmp`:
+
+```text
+TOOL                      | EST. TOKENS (cl100k_base) | SHA-256      | STATUS
+--------------------------|---------------------------|--------------|-------
+append_file               |                      ~258 | 6ae8b2cb5e21 | OK
+copy_file                 |                      ~205 | 9acfaef32ae2 | OK
+create_directory          |                      ~206 | fd9b667e92be | OK
+delete_directory          |                      ~224 | ad043f77c357 | OK
+delete_file               |                      ~220 | 65ae61877a54 | OK
+directory_tree            |                      ~385 | 16c06e9c19fb | OK
+edit_file                 |                      ~483 | a0c4132436e5 | OK
+get_file_info             |                      ~196 | 0e61fbcad27f | OK
+list_allowed_directories  |                      ~154 | f3b56bff4ea4 | OK
+list_directory            |                      ~236 | 3b4bbbd0e1b4 | OK
+list_directory_with_sizes |                      ~272 | 994278959c11 | OK
+move_file                 |                      ~243 | 15171f38a47a | OK
+read_file                 |                      ~237 | 0e9babed8e13 | OK
+read_media_file           |                      ~366 | 764a0cefb130 | OK
+read_multiple_files       |                      ~214 | c7f1382cbb9e | OK
+read_text_file            |                      ~352 | 624e8abbfc4c | OK
+search_files              |                      ~374 | b5115581be44 | OK
+write_file                |                      ~217 | 46079661b497 | OK
+
+Total: ~4,842 tok (est., cl100k_base) across 18 tools
 ```
 
 ## Exit Codes

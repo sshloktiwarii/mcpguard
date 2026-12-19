@@ -304,6 +304,24 @@ func TestSSETransport_Mock(t *testing.T) {
 	}
 }
 
+func TestIDTracker_TelemetryPercentiles(t *testing.T) {
+	tr := NewIDTracker(16)
+	tr.Record([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file"}}`))
+	time.Sleep(2 * time.Millisecond)
+	call, ok := tr.PopEntry(float64(1), false)
+	if !ok || call.Tool != "read_file" || call.Method != "tools/call" {
+		t.Fatalf("unexpected call: %+v ok=%v", call, ok)
+	}
+	tr.Record([]byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file"}}`))
+	if _, ok := tr.PopEntry(float64(2), true); !ok {
+		t.Fatal("expected id 2 tracked")
+	}
+	stats := tr.TelemetrySnapshot()
+	if len(stats) != 1 || stats[0].Tool != "read_file" || stats[0].Calls != 2 || stats[0].Errors != 1 || stats[0].P99Ms < stats[0].P50Ms {
+		t.Fatalf("unexpected telemetry snapshot: %+v", stats)
+	}
+}
+
 func BenchmarkFramingLatency(b *testing.B) {
 	cmd := newPipeCommand()
 	go func() {

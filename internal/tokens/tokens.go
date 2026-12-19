@@ -233,7 +233,7 @@ func formatNumber(n int) string {
 	}
 	for i := len(digits) - 1; i >= 0; i-- {
 		b.WriteByte(digits[i])
-		if i > 0 && (len(digits)-i)%3 == 0 {
+		if i > 0 && i%3 == 0 {
 			b.WriteByte(',')
 		}
 	}

@@ -60,4 +60,10 @@ func TestEstimator_EmptyAndMalformed(t *testing.T) {
 	if got := e.FormatTable(); got != "No tools found" {
 		t.Fatalf("expected 'No tools found', got %q", got)
 	}
+	if got := formatNumber(4842); got != "4,842" {
+		t.Fatalf("expected 4,842, got %q", got)
+	}
+	if got := formatNumber(18400); got != "18,400" {
+		t.Fatalf("expected 18,400, got %q", got)
+	}
 }
