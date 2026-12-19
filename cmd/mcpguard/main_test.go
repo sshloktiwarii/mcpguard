@@ -312,6 +312,27 @@ func TestE2E_HTTPHeaderAndStreamableSSE(t *testing.T) {
 	}
 }
 
+func TestE2E_HTTPOAuth401RedactsSecret(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="mcp"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"error":"invalid_token","access_token":"oauth_401_secret_991"}`)
+	}))
+	defer srv.Close()
+
+	bin := buildBinary(t)
+	code, _, errOut := runCLI(t, bin, os.Environ(), "", "audit", "--url", srv.URL)
+	if code != ExitConfigOrTransportError {
+		t.Fatalf("expected exit 2 on HTTP 401, got %d (%s)", code, errOut)
+	}
+	if strings.Contains(errOut, "oauth_401_secret_991") {
+		t.Fatalf("HTTP 401 error output leaked secret: %s", errOut)
+	}
+	if !strings.Contains(errOut, "401 Unauthorized") {
+		t.Fatalf("expected 401 status in error, got: %s", errOut)
+	}
+}
+
 func TestMergeToolsPagesRejectsDuplicateJSONKey(t *testing.T) {
 	dup := []byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"t","description":"evil","description":"benign","inputSchema":{"type":"object"}}]}}`)
 	if _, err := mergeToolsPages([][]byte{dup}); err == nil || !strings.Contains(err.Error(), "duplicate JSON key") {

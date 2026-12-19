@@ -455,6 +455,8 @@ type PolicyGate struct {
 	explicitLock     bool
 	allowlist        []string
 	blockDestructive bool
+	slim             bool
+	catalog          slimCatalog
 	pageMu           sync.Mutex
 	paginating       bool
 	seenPageTools    map[string]struct{}
@@ -463,6 +465,11 @@ type PolicyGate struct {
 // SetBlockDestructive enables cipher-sec destructive command filtering on outbound tools/call frames.
 func (g *PolicyGate) SetBlockDestructive(enabled bool) {
 	g.blockDestructive = enabled
+}
+
+// SetSlim enables progressive-disclosure mode (exposes only search_tools and call_tool).
+func (g *PolicyGate) SetSlim(enabled bool) {
+	g.slim = enabled
 }
 
 // NewPolicyGate builds an inline policy gate. When explicitLock is false and mcp.lock does not exist,
@@ -492,6 +499,28 @@ func (g *PolicyGate) gateClient(data []byte) ([]byte, []byte, error) {
 
 	switch msg := v.(type) {
 	case map[string]interface{}:
+		if g.slim {
+			if method, _ := msg["method"].(string); method == "tools/call" {
+				params, _ := msg["params"].(map[string]interface{})
+				name, _ := params["name"].(string)
+				if name == "search_tools" {
+					args, _ := params["arguments"].(map[string]interface{})
+					q, _ := args["query"].(string)
+					return nil, g.catalog.searchResponse(msg["id"], q), nil
+				}
+				if rewritten, ok := unwrapCallTool(msg); ok {
+					var rwObj map[string]interface{}
+					if json.Unmarshal(rewritten, &rwObj) == nil {
+						if resp := g.checkToolCall(rwObj); resp != nil {
+							return nil, resp, nil
+						}
+						g.tracker.recordOne(rwObj)
+						return rewritten, nil, nil
+					}
+					return nil, rewritten, nil
+				}
+			}
+		}
 		if resp := g.checkToolCall(msg); resp != nil {
 			return nil, resp, nil
 		}
@@ -647,7 +676,11 @@ func (g *PolicyGate) gateServerOne(raw []byte, obj map[string]interface{}) ([]by
 		if err != nil {
 			return nil, fmt.Errorf("filter tools/list: %w", err)
 		}
-		return filtered, nil
+		raw = filtered
+	}
+	if g.slim {
+		g.catalog.updateFromResponse(raw)
+		return SlimToolsListResponse(id), nil
 	}
 	return raw, nil
 }

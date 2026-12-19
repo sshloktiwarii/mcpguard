@@ -40,9 +40,10 @@ type LockEntry struct {
 
 // LockFile represents the mcp.lock file format.
 type LockFile struct {
-	Version string      `json:"version"`
-	Server  string      `json:"server,omitempty"`
-	Tools   []LockEntry `json:"tools"`
+	Version   string      `json:"version"`
+	Server    string      `json:"server,omitempty"`
+	Signature string      `json:"signature,omitempty"`
+	Tools     []LockEntry `json:"tools"`
 }
 
 // ToolDiff describes a single added, removed, or mutated tool.

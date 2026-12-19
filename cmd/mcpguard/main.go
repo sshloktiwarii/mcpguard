@@ -21,6 +21,7 @@ import (
 	"github.com/sshloktiwarii/mcpguard/internal/ledger"
 	"github.com/sshloktiwarii/mcpguard/internal/lock"
 	"github.com/sshloktiwarii/mcpguard/internal/redact"
+	"github.com/sshloktiwarii/mcpguard/internal/sandbox"
 	"github.com/sshloktiwarii/mcpguard/internal/tokens"
 	"github.com/sshloktiwarii/mcpguard/internal/transport"
 )
@@ -78,6 +79,8 @@ func main() {
 		os.Exit(runInit(args))
 	case "trace-verify":
 		os.Exit(runTraceVerify(args))
+	case "keygen":
+		os.Exit(runKeygen(args))
 	case "help", "-h", "--help":
 		printUsage()
 		os.Exit(ExitOK)
@@ -102,11 +105,16 @@ Commands:
   audit        Print token usage estimate for tools/list (exits 0; use verify to gate CI)
   init         Auto-wrap Claude Desktop, Cursor, or VS Code MCP JSON configs
   trace-verify Verify a Merkle-chained JSONL trace created with --merkle
+  keygen       Generate an Ed25519 keypair for signing mcp.lock
 
 Flags:
   --trace <path>      Write redacted JSONL trace to file (mode 0600)
   --merkle            Chain trace entries with SHA-256 Merkle proofs (wrap only)
   --block-destructive Block destructive shell commands in tools/call (wrap only)
+  --slim              Expose only search_tools and call_tool (wrap only)
+  --sandbox           Run stdio MCP server inside macOS Seatbelt sandbox (wrap only)
+  --sign-key <path>   Ed25519 private key to sign mcp.lock (lock only)
+  --pub-key <path>    Ed25519 public key to verify mcp.lock signature (verify, wrap)
   --allow <list>      Comma-separated tool allowlist (wrap only)
   --url <url>         HTTP/SSE endpoint URL (alternative to -- <cmd>)
   --lock-file <path>  Path to mcp.lock (default: ./mcp.lock)
@@ -179,6 +187,9 @@ func runWrap(args []string) int {
 	tracePath := fs.String("trace", "", "Write redacted JSONL trace to file")
 	merkleTrace := fs.Bool("merkle", false, "Chain trace entries with SHA-256 Merkle proofs")
 	blockDestructive := fs.Bool("block-destructive", false, "Block destructive commands in outbound tools/call")
+	slimMode := fs.Bool("slim", false, "Expose only search_tools and call_tool")
+	sandboxMode := fs.Bool("sandbox", false, "Run stdio server inside macOS Seatbelt sandbox")
+	pubKeyPath := fs.String("pub-key", "", "Ed25519 public key to verify mcp.lock signature")
 	allowlist := fs.String("allow", "", "Comma-separated tool allowlist")
 	urlFlag := fs.String("url", "", "HTTP/SSE endpoint URL")
 	lockFile := fs.String("lock-file", "mcp.lock", "Path to mcp.lock")
@@ -229,8 +240,15 @@ func runWrap(args []string) int {
 	}
 	lockMgr := lock.NewLockManager(*lockFile)
 	lockMgr.SetServer(serverIdentity(*urlFlag, fs.Args()))
+	if *pubKeyPath != "" {
+		if err := verifyLockSignature(lockMgr, *pubKeyPath); err != nil {
+			fmt.Fprintf(os.Stderr, "LOCK SIGNATURE ERROR: %v\n", err)
+			return ExitDriftOrBlocked
+		}
+	}
 	gate := transport.NewPolicyGate(lockMgr, explicitLock, parseAllowlist(*allowlist))
 	gate.SetBlockDestructive(*blockDestructive)
+	gate.SetSlim(*slimMode)
 	opts := []transport.Option{
 		transport.WithClientOut(os.Stdout),
 		transport.WithStderrOut(os.Stderr),
@@ -252,7 +270,16 @@ func runWrap(args []string) int {
 			return ExitConfigOrTransportError
 		}
 		// Leave cmd.Stderr unset so StdioTransport can attach StderrPipe and redact output.
-		cmd := exec.CommandContext(ctx, remaining[0], remaining[1:]...)
+		var cmd *exec.Cmd
+		if *sandboxMode {
+			cmd, err = sandbox.WrapCommand(ctx, remaining)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Sandbox failed: %v\n", err)
+				return ExitConfigOrTransportError
+			}
+		} else {
+			cmd = exec.CommandContext(ctx, remaining[0], remaining[1:]...)
+		}
 		trans = transport.NewStdioTransport(&transport.RealCommand{Cmd: cmd}, traceWriter, opts...)
 	}
 
@@ -371,6 +398,35 @@ func runTraceVerify(args []string) int {
 	return ExitOK
 }
 
+func verifyLockSignature(mgr *lock.LockManager, pubPath string) error {
+	pub, err := lock.LoadPublicKey(pubPath)
+	if err != nil {
+		return err
+	}
+	lf, err := mgr.LoadLockFile()
+	if err != nil {
+		return err
+	}
+	return lf.VerifySignature(pub)
+}
+
+func runKeygen(args []string) int {
+	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	outPrefix := fs.String("out", "mcpguard", "Output path prefix (<prefix>.key and <prefix>.pub)")
+	if err := fs.Parse(args); err != nil {
+		return ExitConfigOrTransportError
+	}
+	privPath := *outPrefix + ".key"
+	pubPath := *outPrefix + ".pub"
+	if err := lock.GenerateKeypair(privPath, pubPath); err != nil {
+		fmt.Fprintf(os.Stderr, "keygen failed: %v\n", err)
+		return ExitConfigOrTransportError
+	}
+	fmt.Printf("Generated Ed25519 keypair: %s (private, 0600), %s (public)\n", privPath, pubPath)
+	return ExitOK
+}
+
 func runLock(args []string) int {
 	fs := flag.NewFlagSet("lock", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -378,6 +434,7 @@ func runLock(args []string) int {
 	urlFlag := fs.String("url", "", "HTTP/SSE endpoint URL")
 	lockFile := fs.String("lock-file", "mcp.lock", "Path to mcp.lock")
 	updateTool := fs.String("update", "", "Update only the named tool in mcp.lock")
+	signKeyPath := fs.String("sign-key", "", "Ed25519 private key path to sign mcp.lock")
 	var hdrs headerFlags
 	fs.Var(&hdrs, "header", `HTTP header "K: V" (repeatable)`)
 
@@ -399,6 +456,12 @@ func runLock(args []string) int {
 			fmt.Fprintf(os.Stderr, "Lock update failed: %v\n", err)
 			return ExitConfigOrTransportError
 		}
+		if *signKeyPath != "" {
+			if err := signLockFile(mgr, *signKeyPath); err != nil {
+				fmt.Fprintf(os.Stderr, "Sign failed: %v\n", err)
+				return ExitConfigOrTransportError
+			}
+		}
 		if modified {
 			fmt.Printf("mcp.lock updated tool %q\n", *updateTool)
 		} else {
@@ -412,9 +475,30 @@ func runLock(args []string) int {
 		fmt.Fprintf(os.Stderr, "Lock failed: %v\n", err)
 		return ExitConfigOrTransportError
 	}
+	if *signKeyPath != "" {
+		if err := signLockFile(mgr, *signKeyPath); err != nil {
+			fmt.Fprintf(os.Stderr, "Sign failed: %v\n", err)
+			return ExitConfigOrTransportError
+		}
+	}
 
 	fmt.Printf("mcp.lock updated: +%d added, %d modified, %d removed\n", added, modified, removed)
 	return ExitOK
+}
+
+func signLockFile(mgr *lock.LockManager, privPath string) error {
+	priv, err := lock.LoadPrivateKey(privPath)
+	if err != nil {
+		return err
+	}
+	lf, err := mgr.LoadLockFile()
+	if err != nil {
+		return err
+	}
+	if err := lf.Sign(priv); err != nil {
+		return err
+	}
+	return mgr.SaveLockFile(lf)
 }
 
 func runVerify(args []string) int {
@@ -423,6 +507,7 @@ func runVerify(args []string) int {
 
 	urlFlag := fs.String("url", "", "HTTP/SSE endpoint URL")
 	lockFile := fs.String("lock-file", "mcp.lock", "Path to mcp.lock")
+	pubKeyPath := fs.String("pub-key", "", "Ed25519 public key to verify mcp.lock signature")
 	format := fs.String("format", "text", "Output format: text, json, or sarif")
 	var hdrs headerFlags
 	fs.Var(&hdrs, "header", `HTTP header "K: V" (repeatable)`)
@@ -443,6 +528,12 @@ func runVerify(args []string) int {
 
 	mgr := lock.NewLockManager(*lockFile)
 	mgr.SetServer(serverIdentity(*urlFlag, fs.Args()))
+	if *pubKeyPath != "" {
+		if err := verifyLockSignature(mgr, *pubKeyPath); err != nil {
+			fmt.Fprintf(os.Stderr, "VERIFICATION FAILED: %v\n", err)
+			return ExitDriftOrBlocked
+		}
+	}
 	res, err := mgr.VerifyDetailed(data)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Verify failed: %v\n", err)

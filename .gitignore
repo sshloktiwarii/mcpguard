@@ -6,6 +6,7 @@
 *.log
 *.trace
 *.jsonl
+*.db
 
 # Environment files
 .env*

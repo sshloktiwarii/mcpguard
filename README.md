@@ -35,8 +35,15 @@ mcpguard init --lock
 mcpguard init --bin /usr/local/bin/mcpguard --config ~/.cursor/mcp.json
 mcpguard init --undo
 
-# Transparent 2-way proxy (stdio or SSE/Streamable HTTP)
-mcpguard wrap --allow read_file,search --lock-file mcp.lock --trace trace.jsonl -- python -m my_mcp_server
+# Generate Ed25519 keys, sign mcp.lock, and verify signature
+mcpguard keygen --out mcpguard
+mcpguard lock --sign-key mcpguard.key -- python -m my_mcp_server
+mcpguard verify --pub-key mcpguard.pub -- python -m my_mcp_server
+
+# Transparent 2-way proxy (with optional --slim, --sandbox, --merkle, --block-destructive)
+mcpguard wrap --slim --allow read_file --trace trace.jsonl --merkle --block-destructive -- python -m my_mcp_server
+mcpguard wrap --sandbox -- npx -y @modelcontextprotocol/server-filesystem /tmp
+mcpguard trace-verify --trace trace.jsonl
 ```
 
 ## Real Output
@@ -70,10 +77,11 @@ Total: ~4,842 tok (est., cl100k_base) across 18 tools
 
 ### Live Public MCP Server Benchmark (`./scripts/bench_servers.sh`)
 
-Measured across 7 live Node (`npx`) and Python (`uvx`) MCP servers (`sqlite` and `postgres` require DB args/URLs):
+Measured across 8 live Node (`npx`) and Python (`uvx`) MCP servers (`sqlite` and `postgres` require DB args/URLs):
 
 | Server | Tools | Est. Tokens (cl100k_base) |
 | --- | ---: | ---: |
+| `everything` | 16 | ~11,918 |
 | `filesystem` | 18 | ~4,842 |
 | `memory` | 9 | ~3,338 |
 | `git` | 15 | ~2,440 |

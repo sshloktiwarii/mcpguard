@@ -1,0 +1,112 @@
+package lock
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// GenerateKeypair creates a base64-encoded Ed25519 keypair at privPath (0600) and pubPath (0644).
+func GenerateKeypair(privPath, pubPath string) error {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return fmt.Errorf("generate ed25519 keypair: %w", err)
+	}
+	if err := os.WriteFile(privPath, []byte(base64.StdEncoding.EncodeToString(priv)+"\n"), 0600); err != nil {
+		return fmt.Errorf("write private key: %w", err)
+	}
+	if err := os.WriteFile(pubPath, []byte(base64.StdEncoding.EncodeToString(pub)+"\n"), 0644); err != nil {
+		return fmt.Errorf("write public key: %w", err)
+	}
+	return nil
+}
+
+// LoadPrivateKey reads a base64-encoded Ed25519 private key from path.
+func LoadPrivateKey(path string) (ed25519.PrivateKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return nil, fmt.Errorf("decode private key %q: %w", path, err)
+	}
+	if len(b) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("invalid ed25519 private key length %d", len(b))
+	}
+	return ed25519.PrivateKey(b), nil
+}
+
+// LoadPublicKey reads a base64-encoded Ed25519 public key from path.
+func LoadPublicKey(path string) (ed25519.PublicKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return nil, fmt.Errorf("decode public key %q: %w", path, err)
+	}
+	if len(b) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("invalid ed25519 public key length %d", len(b))
+	}
+	return ed25519.PublicKey(b), nil
+}
+
+func (lf *LockFile) signingPayload() ([]byte, error) {
+	tools := make([]interface{}, 0, len(lf.Tools))
+	for _, t := range lf.Tools {
+		tools = append(tools, map[string]interface{}{
+			"name": t.Name,
+			"hash": t.Hash,
+		})
+	}
+	return CanonicalizeJSON(map[string]interface{}{
+		"version": lf.Version,
+		"server":  lf.Server,
+		"tools":   tools,
+	})
+}
+
+// Sign signs the lock file's canonical {version, server, tools} payload with priv.
+func (lf *LockFile) Sign(priv ed25519.PrivateKey) error {
+	if len(priv) != ed25519.PrivateKeySize {
+		return errors.New("invalid ed25519 private key")
+	}
+	payload, err := lf.signingPayload()
+	if err != nil {
+		return err
+	}
+	sig := ed25519.Sign(priv, payload)
+	lf.Signature = base64.StdEncoding.EncodeToString(sig)
+	return nil
+}
+
+// VerifySignature verifies the lock file's Ed25519 signature against pub.
+func (lf *LockFile) VerifySignature(pub ed25519.PublicKey) error {
+	if lf.Signature == "" {
+		return errors.New("lock file is unsigned")
+	}
+	if len(pub) != ed25519.PublicKeySize {
+		return errors.New("invalid ed25519 public key")
+	}
+	sig, err := base64.StdEncoding.DecodeString(lf.Signature)
+	if err != nil {
+		return fmt.Errorf("decode lock signature: %w", err)
+	}
+	if len(sig) != ed25519.SignatureSize {
+		return errors.New("invalid lock signature length")
+	}
+	payload, err := lf.signingPayload()
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(pub, payload, sig) {
+		return errors.New("lock file signature verification failed")
+	}
+	return nil
+}
