@@ -1,0 +1,28 @@
+# Binaries
+/mcpguard
+*.exe
+
+# Logs and traces
+*.log
+*.trace
+*.jsonl
+
+# Environment files
+.env*
+!.env.example
+
+# Build artifacts
+*.test
+*.out
+coverage.*
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS / macOS AppleDouble
+.DS_Store
+._*
+Thumbs.db

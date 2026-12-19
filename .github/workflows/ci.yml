@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - run: go vet ./...
+      - run: go test -v -race -timeout 10s ./...
+      - run: go test -bench=BenchmarkFramingLatency -benchmem ./internal/transport
+      - run: go build -o mcpguard ./cmd/mcpguard
+      - run: ./mcpguard --help

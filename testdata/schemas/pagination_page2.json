@@ -1,0 +1,13 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "tools": [
+      {
+        "name": "write_file",
+        "description": "Write a file",
+        "inputSchema": { "type": "object" }
+      }
+    ]
+  }
+}

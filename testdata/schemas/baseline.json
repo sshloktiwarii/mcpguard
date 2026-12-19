@@ -1,0 +1,36 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "tools": [
+      {
+        "name": "read_file",
+        "title": "Read File",
+        "description": "Read a file from the local filesystem",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Path to file"
+            }
+          },
+          "required": ["path"]
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "content": { "type": "string" }
+          }
+        },
+        "annotations": {
+          "readOnlyHint": true,
+          "destructiveHint": false
+        },
+        "_meta": {
+          "owner": "platform"
+        }
+      }
+    ]
+  }
+}
