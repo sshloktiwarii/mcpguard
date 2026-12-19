@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sshloktiwarii/mcpguard/internal/ledger"
 	"github.com/sshloktiwarii/mcpguard/internal/lock"
 	"github.com/sshloktiwarii/mcpguard/internal/redact"
 	"github.com/sshloktiwarii/mcpguard/internal/tokens"
@@ -75,6 +76,8 @@ func main() {
 		os.Exit(runAudit(args))
 	case "init":
 		os.Exit(runInit(args))
+	case "trace-verify":
+		os.Exit(runTraceVerify(args))
 	case "help", "-h", "--help":
 		printUsage()
 		os.Exit(ExitOK)
@@ -96,11 +99,14 @@ Commands:
   wrap    Transparent proxy for MCP servers (stdio or HTTP/SSE)
   lock    Generate or update mcp.lock from tools/list
   verify  Verify tools/list against mcp.lock (CI gate)
-  audit   Print token usage estimate for tools/list (exits 0; use verify to gate CI)
-  init    Auto-wrap Claude Desktop, Cursor, or VS Code MCP JSON configs
+  audit        Print token usage estimate for tools/list (exits 0; use verify to gate CI)
+  init         Auto-wrap Claude Desktop, Cursor, or VS Code MCP JSON configs
+  trace-verify Verify a Merkle-chained JSONL trace created with --merkle
 
 Flags:
   --trace <path>      Write redacted JSONL trace to file (mode 0600)
+  --merkle            Chain trace entries with SHA-256 Merkle proofs (wrap only)
+  --block-destructive Block destructive shell commands in tools/call (wrap only)
   --allow <list>      Comma-separated tool allowlist (wrap only)
   --url <url>         HTTP/SSE endpoint URL (alternative to -- <cmd>)
   --lock-file <path>  Path to mcp.lock (default: ./mcp.lock)
@@ -171,6 +177,8 @@ func runWrap(args []string) int {
 	fs.SetOutput(os.Stderr)
 
 	tracePath := fs.String("trace", "", "Write redacted JSONL trace to file")
+	merkleTrace := fs.Bool("merkle", false, "Chain trace entries with SHA-256 Merkle proofs")
+	blockDestructive := fs.Bool("block-destructive", false, "Block destructive commands in outbound tools/call")
 	allowlist := fs.String("allow", "", "Comma-separated tool allowlist")
 	urlFlag := fs.String("url", "", "HTTP/SSE endpoint URL")
 	lockFile := fs.String("lock-file", "mcp.lock", "Path to mcp.lock")
@@ -192,7 +200,11 @@ func runWrap(args []string) int {
 
 	var traceWriter io.Writer
 	if traceFile != nil {
-		traceWriter = traceFile
+		if *merkleTrace {
+			traceWriter = ledger.NewWriter(traceFile)
+		} else {
+			traceWriter = traceFile
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -218,6 +230,7 @@ func runWrap(args []string) int {
 	lockMgr := lock.NewLockManager(*lockFile)
 	lockMgr.SetServer(serverIdentity(*urlFlag, fs.Args()))
 	gate := transport.NewPolicyGate(lockMgr, explicitLock, parseAllowlist(*allowlist))
+	gate.SetBlockDestructive(*blockDestructive)
 	opts := []transport.Option{
 		transport.WithClientOut(os.Stdout),
 		transport.WithStderrOut(os.Stderr),
@@ -331,6 +344,30 @@ func runWrap(args []string) int {
 		fmt.Fprintf(os.Stderr, "wrap failed: %v\n", runErr)
 		return ExitConfigOrTransportError
 	}
+	return ExitOK
+}
+
+func runTraceVerify(args []string) int {
+	fs := flag.NewFlagSet("trace-verify", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	tracePath := fs.String("trace", "", "Path to Merkle-chained JSONL trace file")
+	if err := fs.Parse(args); err != nil || *tracePath == "" {
+		fmt.Fprintln(os.Stderr, "trace-verify: missing required --trace <path>")
+		return ExitConfigOrTransportError
+	}
+	f, err := os.Open(*tracePath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "trace-verify: %v\n", err)
+		return ExitConfigOrTransportError
+	}
+	defer f.Close()
+
+	count, root, err := ledger.VerifyReader(f)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "TRACE VERIFICATION FAILED: %v\n", err)
+		return ExitDriftOrBlocked
+	}
+	fmt.Printf("TRACE VERIFICATION PASSED: %d entries, root=%s\n", count, root)
 	return ExitOK
 }
 

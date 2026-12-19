@@ -450,13 +450,19 @@ func (g *PolicyGate) Telemetry() []ToolStats {
 // PolicyGate correlates id->method, verifies mcp.lock on tools/list (including paginated responses),
 // and enforces --allow on both tools/list and tools/call.
 type PolicyGate struct {
-	tracker       *IDTracker
-	lockMgr       *lock.LockManager
-	explicitLock  bool
-	allowlist     []string
-	pageMu        sync.Mutex
-	paginating    bool
-	seenPageTools map[string]struct{}
+	tracker          *IDTracker
+	lockMgr          *lock.LockManager
+	explicitLock     bool
+	allowlist        []string
+	blockDestructive bool
+	pageMu           sync.Mutex
+	paginating       bool
+	seenPageTools    map[string]struct{}
+}
+
+// SetBlockDestructive enables cipher-sec destructive command filtering on outbound tools/call frames.
+func (g *PolicyGate) SetBlockDestructive(enabled bool) {
+	g.blockDestructive = enabled
 }
 
 // NewPolicyGate builds an inline policy gate. When explicitLock is false and mcp.lock does not exist,
@@ -531,23 +537,31 @@ func (g *PolicyGate) gateClient(data []byte) ([]byte, []byte, error) {
 }
 
 func (g *PolicyGate) checkToolCall(obj map[string]interface{}) []byte {
-	if len(g.allowlist) == 0 {
-		return nil
-	}
 	method, _ := obj["method"].(string)
 	if method != "tools/call" {
 		return nil
 	}
+	id := obj["id"]
 	params, _ := obj["params"].(map[string]interface{})
 	name, _ := params["name"].(string)
-	if filter.IsAllowed(name, g.allowlist) {
-		return nil
+
+	if len(g.allowlist) > 0 && !filter.IsAllowed(name, g.allowlist) {
+		if id == nil {
+			return nil
+		}
+		return jsonRPCError(id, -32602, fmt.Sprintf("tool %q blocked by mcpguard --allow policy", name))
 	}
-	id := obj["id"]
-	if id == nil {
-		return nil
+	if g.blockDestructive {
+		if rawArgs, err := json.Marshal(params["arguments"]); err == nil {
+			if blocked, reason := filter.CheckDestructive(rawArgs); blocked {
+				if id == nil {
+					return nil
+				}
+				return jsonRPCError(id, -32602, fmt.Sprintf("tool %q blocked by mcpguard --block-destructive: %s", name, reason))
+			}
+		}
 	}
-	return jsonRPCError(id, -32602, fmt.Sprintf("tool %q blocked by mcpguard --allow policy", name))
+	return nil
 }
 
 func (g *PolicyGate) gateServer(data []byte) ([]byte, []byte, error) {

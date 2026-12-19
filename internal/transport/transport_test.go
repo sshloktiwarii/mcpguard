@@ -416,6 +416,29 @@ func TestPolicyGate_PaginatedToolsListAndIDTrackerNoEvictToolsList(t *testing.T)
 	}
 }
 
+func TestCircuitBreaker_OpenAndRecover(t *testing.T) {
+	cb := NewCircuitBreaker(2, 40*time.Millisecond)
+	if !cb.Allow() {
+		t.Fatal("expected closed breaker to allow")
+	}
+	cb.RecordFailure()
+	if !cb.Allow() {
+		t.Fatal("expected breaker still closed after 1 failure")
+	}
+	cb.RecordFailure()
+	if cb.Allow() {
+		t.Fatal("expected breaker open after threshold failures")
+	}
+	time.Sleep(55 * time.Millisecond)
+	if !cb.Allow() {
+		t.Fatal("expected breaker half-open after cooldown")
+	}
+	cb.RecordSuccess()
+	if !cb.Allow() {
+		t.Fatal("expected breaker closed after success")
+	}
+}
+
 func BenchmarkFramingLatency(b *testing.B) {
 	cmd := newPipeCommand()
 	go func() {

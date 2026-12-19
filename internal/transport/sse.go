@@ -24,6 +24,7 @@ type SSETransport struct {
 	postURL     *url.URL
 	sessionID   string
 	headers     http.Header
+	breaker     *CircuitBreaker
 	clientOut   *LockedWriter
 	traceWriter *LockedWriter
 	gate        FrameGate
@@ -101,6 +102,7 @@ func NewSSETransport(serverURL string, headers http.Header, traceWriter io.Write
 		url:         u,
 		postURL:     u,
 		headers:     cloneHeaders(headers),
+		breaker:     NewCircuitBreaker(5, 15*time.Second),
 		clientOut:   NewLockedWriter(cfg.clientOut),
 		traceWriter: NewLockedWriter(traceWriter),
 		gate:        cfg.gate,
@@ -285,6 +287,10 @@ func (t *SSETransport) Write(data []byte) (int, error) {
 		cp = forward
 	}
 
+	if !t.breaker.Allow() {
+		return 0, ErrCircuitOpen
+	}
+
 	req, err := http.NewRequestWithContext(t.ctx, http.MethodPost, t.getPostURL(), bytes.NewReader(cp))
 	if err != nil {
 		return 0, fmt.Errorf("create POST request: %w", err)
@@ -295,6 +301,7 @@ func (t *SSETransport) Write(data []byte) (int, error) {
 
 	resp, err := t.client.Do(req)
 	if err != nil {
+		t.breaker.RecordFailure()
 		return 0, fmt.Errorf("POST request: %w", err)
 	}
 	defer resp.Body.Close()
@@ -306,9 +313,13 @@ func (t *SSETransport) Write(data []byte) (int, error) {
 	}
 
 	if resp.StatusCode >= 400 {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode >= 500 {
+			t.breaker.RecordFailure()
+		}
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return 0, fmt.Errorf("POST failed: %s: %s", resp.Status, t.redactor.Redact(snippet))
 	}
+	t.breaker.RecordSuccess()
 	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent {
 		return len(data), nil
 	}

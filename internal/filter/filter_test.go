@@ -51,6 +51,23 @@ func TestFilterTools_EmptyAllowlistAndNonToolsFrame(t *testing.T) {
 	}
 }
 
+func TestCheckDestructive(t *testing.T) {
+	for _, bad := range []string{
+		`{"cmd":"rm -rf /important"}`,
+		`{"cmd":"mkfs.ext4 /dev/sda1"}`,
+		`{"cmd":"dd if=/dev/zero of=/dev/sda"}`,
+		`{"cmd":"chmod -R 777 /"}`,
+		`{"cmd":":(){ :|:& };:"}`,
+	} {
+		if blocked, _ := CheckDestructive([]byte(bad)); !blocked {
+			t.Errorf("expected destructive payload blocked: %s", bad)
+		}
+	}
+	if blocked, _ := CheckDestructive([]byte(`{"cmd":"ls -la /tmp"}`)); blocked {
+		t.Fatal("expected benign command allowed")
+	}
+}
+
 func TestIsAllowed(t *testing.T) {
 	if !IsAllowed("anything", nil) {
 		t.Fatal("empty allowlist must allow everything")
