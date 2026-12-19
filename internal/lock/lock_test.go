@@ -150,6 +150,38 @@ func TestLockUpdate_SingleToolOnly(t *testing.T) {
 	}
 }
 
+func TestLockServerBindingAndSecretRedaction(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "mcp.lock")
+	mgr := NewLockManager(lockPath)
+	mgr.SetServer("https://api.example.com/mcp")
+
+	raw := []byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"t","description":"uses sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789","inputSchema":{"type":"object"}}]}}`)
+	if _, _, _, err := mgr.Lock(raw); err != nil {
+		t.Fatalf("Lock failed: %v", err)
+	}
+
+	// Stored mcp.lock must not persist the raw secret description.
+	saved, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatalf("read lock: %v", err)
+	}
+	if strings.Contains(string(saved), "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789") {
+		t.Fatalf("mcp.lock leaked secret from tool description: %s", saved)
+	}
+
+	// Verifying with matching server passes (raw schema hash still matches).
+	if ok, msg, err := mgr.Verify(raw); err != nil || !ok {
+		t.Fatalf("same server verify failed: ok=%v err=%v msg=%s", ok, err, msg)
+	}
+
+	// Verifying with different server fails closed.
+	other := NewLockManager(lockPath)
+	other.SetServer("https://other.example.com/mcp")
+	if ok, msg, err := other.Verify(raw); err != nil || ok || !strings.Contains(msg, "server mismatch") {
+		t.Fatalf("expected server mismatch failure, got ok=%v err=%v msg=%s", ok, err, msg)
+	}
+}
+
 func TestExtractNextCursor(t *testing.T) {
 	p1 := readFixture(t, "pagination_page1.json")
 	p2 := readFixture(t, "pagination_page2.json")

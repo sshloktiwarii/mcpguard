@@ -17,6 +17,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/sergi/go-diff/diffmatchpatch"
+	"github.com/sshloktiwarii/mcpguard/internal/redact"
 )
 
 // ToolSchema represents all security-relevant fields of an MCP tool definition.
@@ -40,6 +41,7 @@ type LockEntry struct {
 // LockFile represents the mcp.lock file format.
 type LockFile struct {
 	Version string      `json:"version"`
+	Server  string      `json:"server,omitempty"`
 	Tools   []LockEntry `json:"tools"`
 }
 
@@ -61,12 +63,18 @@ type VerifyResult struct {
 
 // LockManager manages mcp.lock I/O, canonical hashing, and verification.
 type LockManager struct {
-	path string
+	path   string
+	server string
 }
 
 // NewLockManager creates a new lock manager for path.
 func NewLockManager(path string) *LockManager {
 	return &LockManager{path: path}
+}
+
+// SetServer binds a server identity (redacted URL or command) to mcp.lock operations.
+func (m *LockManager) SetServer(server string) {
+	m.server = strings.TrimSpace(server)
 }
 
 // Path returns the configured lock file path.
@@ -545,6 +553,19 @@ func (m *LockManager) SaveLockFile(lockFile *LockFile) error {
 	return nil
 }
 
+func redactToolSchema(s ToolSchema) ToolSchema {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return s
+	}
+	redacted := redact.NewRedactor().Redact(raw)
+	var out ToolSchema
+	if err := json.Unmarshal(redacted, &out); err != nil {
+		return s
+	}
+	return out
+}
+
 // Lock creates or replaces mcp.lock from a tools/list response.
 func (m *LockManager) Lock(data []byte) (added, modified, removed int, err error) {
 	schemas, err := ExtractToolsFromResponse(data)
@@ -582,12 +603,15 @@ func (m *LockManager) Lock(data []byte) (added, modified, removed int, err error
 		newTools = append(newTools, LockEntry{
 			Name:   schema.Name,
 			Hash:   hash,
-			Schema: schema,
+			Schema: redactToolSchema(schema),
 		})
 	}
 
 	removed = len(existing)
 	lockFile.Version = "1"
+	if m.server != "" {
+		lockFile.Server = m.server
+	}
 	lockFile.Tools = newTools
 
 	if err := m.SaveLockFile(lockFile); err != nil {
@@ -627,13 +651,13 @@ func (m *LockManager) LockUpdate(data []byte, toolName string) (modified bool, e
 	for i := range lockFile.Tools {
 		if lockFile.Tools[i].Name == toolName {
 			modified = lockFile.Tools[i].Hash != hash
-			lockFile.Tools[i] = LockEntry{Name: toolName, Hash: hash, Schema: *target}
+			lockFile.Tools[i] = LockEntry{Name: toolName, Hash: hash, Schema: redactToolSchema(*target)}
 			found = true
 			break
 		}
 	}
 	if !found {
-		lockFile.Tools = append(lockFile.Tools, LockEntry{Name: toolName, Hash: hash, Schema: *target})
+		lockFile.Tools = append(lockFile.Tools, LockEntry{Name: toolName, Hash: hash, Schema: redactToolSchema(*target)})
 		modified = true
 	}
 
@@ -669,6 +693,15 @@ func (m *LockManager) VerifyDetailed(data []byte) (*VerifyResult, error) {
 			LockFile:  m.path,
 			ToolCount: len(schemas),
 			Message:   fmt.Sprintf("lock file %q has no tool entries; refusing to fail open", m.path),
+		}, nil
+	}
+
+	if m.server != "" && lockFile.Server != "" && lockFile.Server != m.server {
+		return &VerifyResult{
+			Passed:    false,
+			LockFile:  m.path,
+			ToolCount: len(schemas),
+			Message:   fmt.Sprintf("server mismatch: lock file is bound to %q, got %q", lockFile.Server, m.server),
 		}, nil
 	}
 

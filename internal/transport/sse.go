@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sshloktiwarii/mcpguard/internal/redact"
@@ -44,11 +45,12 @@ type SSETransport struct {
 	errMu    sync.Mutex
 	fatalErr error
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	once   sync.Once
-	prodWG sync.WaitGroup
-	teeWG  sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
+	once    sync.Once
+	prodWG  sync.WaitGroup
+	teeWG   sync.WaitGroup
+	dropped atomic.Uint64
 }
 
 // SameOriginCheckRedirect rejects cross-origin HTTP redirects so custom auth/session headers never leak.
@@ -107,7 +109,7 @@ func NewSSETransport(serverURL string, headers http.Header, traceWriter io.Write
 		maxBytes:    cfg.maxFrameBytes,
 		emitFrames:  cfg.emitFrames,
 		frames:      make(chan Frame, 100),
-		teeFrames:   make(chan Frame, 100),
+		teeFrames:   make(chan Frame, 1024),
 		framesDone:  make(chan struct{}),
 		done:        make(chan struct{}),
 		ctx:         ctx,
@@ -179,13 +181,22 @@ func (t *SSETransport) setPostURL(raw string) error {
 	return nil
 }
 
+// DroppedFrames returns the number of tee frames dropped due to a slow observer or trace writer.
+func (t *SSETransport) DroppedFrames() uint64 {
+	return t.dropped.Load()
+}
+
 func (t *SSETransport) sendTee(frame Frame) {
 	t.closedMu.RLock()
 	if t.closed {
 		t.closedMu.RUnlock()
 		return
 	}
-	t.teeFrames <- frame
+	select {
+	case t.teeFrames <- frame:
+	default:
+		t.dropped.Add(1)
+	}
 	t.closedMu.RUnlock()
 }
 

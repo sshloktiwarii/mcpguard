@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sshloktiwarii/mcpguard/internal/filter"
@@ -780,9 +781,10 @@ type StdioTransport struct {
 	errMu    sync.Mutex
 	fatalErr error
 
-	once   sync.Once
-	prodWG sync.WaitGroup
-	teeWG  sync.WaitGroup
+	once    sync.Once
+	prodWG  sync.WaitGroup
+	teeWG   sync.WaitGroup
+	dropped atomic.Uint64
 }
 
 // NewStdioTransport creates a stdio transport.
@@ -804,7 +806,7 @@ func NewStdioTransport(cmd Command, traceWriter io.Writer, opts ...Option) *Stdi
 		maxBytes:    cfg.maxFrameBytes,
 		emitFrames:  cfg.emitFrames,
 		frames:      make(chan Frame, 100),
-		teeFrames:   make(chan Frame, 100),
+		teeFrames:   make(chan Frame, 1024),
 		framesDone:  make(chan struct{}),
 		done:        make(chan struct{}),
 	}
@@ -862,13 +864,22 @@ func (t *StdioTransport) Start(_ context.Context) error {
 	return nil
 }
 
+// DroppedFrames returns the number of tee frames dropped due to a slow observer or trace writer.
+func (t *StdioTransport) DroppedFrames() uint64 {
+	return t.dropped.Load()
+}
+
 func (t *StdioTransport) sendTee(frame Frame) {
 	t.closedMu.RLock()
 	if t.closed {
 		t.closedMu.RUnlock()
 		return
 	}
-	t.teeFrames <- frame
+	select {
+	case t.teeFrames <- frame:
+	default:
+		t.dropped.Add(1)
+	}
 	t.closedMu.RUnlock()
 }
 

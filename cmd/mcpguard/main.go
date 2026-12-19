@@ -152,6 +152,13 @@ func flagWasSet(fs *flag.FlagSet, name string) bool {
 	return found
 }
 
+func serverIdentity(urlFlag string, cmdArgs []string) string {
+	if urlFlag != "" {
+		return string(redact.NewRedactor().Redact([]byte(urlFlag)))
+	}
+	return strings.Join(cmdArgs, " ")
+}
+
 func openTraceFile(path string) (*os.File, error) {
 	if path == "" {
 		return nil, nil
@@ -209,6 +216,7 @@ func runWrap(args []string) int {
 		}
 	}
 	lockMgr := lock.NewLockManager(*lockFile)
+	lockMgr.SetServer(serverIdentity(*urlFlag, fs.Args()))
 	gate := transport.NewPolicyGate(lockMgr, explicitLock, parseAllowlist(*allowlist))
 	opts := []transport.Option{
 		transport.WithClientOut(os.Stdout),
@@ -290,6 +298,12 @@ func runWrap(args []string) int {
 	closeErr := trans.Close()
 	cancel()
 
+	if df, ok := trans.(interface{ DroppedFrames() uint64 }); ok {
+		if n := df.DroppedFrames(); n > 0 {
+			fmt.Fprintf(os.Stderr, "[mcpguard] warning: %d tee frame(s) dropped due to slow observer/trace writer\n", n)
+		}
+	}
+
 	if traceWriter != nil {
 		if stats := gate.Telemetry(); len(stats) > 0 {
 			summary, err := json.Marshal(map[string]interface{}{
@@ -341,6 +355,7 @@ func runLock(args []string) int {
 	}
 
 	mgr := lock.NewLockManager(*lockFile)
+	mgr.SetServer(serverIdentity(*urlFlag, fs.Args()))
 	if *updateTool != "" {
 		modified, err := mgr.LockUpdate(data, *updateTool)
 		if err != nil {
@@ -390,6 +405,7 @@ func runVerify(args []string) int {
 	}
 
 	mgr := lock.NewLockManager(*lockFile)
+	mgr.SetServer(serverIdentity(*urlFlag, fs.Args()))
 	res, err := mgr.VerifyDetailed(data)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Verify failed: %v\n", err)
