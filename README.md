@@ -1,24 +1,27 @@
 # mcpguard
 
-Single-binary, zero-egress Go proxy that sits on the Model Context Protocol (MCP) data plane to:
+Local Go proxy for Model Context Protocol (MCP) servers over stdio, SSE, and Streamable HTTP. It has no cloud relay, telemetry, or external runtime dependencies.
 
-- **Audit** startup tool-schema token bloat (`~est., cl100k_base`) with short SHA-256 and lock status.
-- **Pin & Verify** every tool (`name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations`, `_meta`) using RFC 8785 (JCS) canonical JSON + SHA-256 in `mcp.lock`.
-- **Gate** exposed tools with `--allow` on both `tools/list` responses and outbound `tools/call` requests.
-- **Scrub** secrets deeply (headers, URLs/fragments/userinfo/nested params, JSON batch arrays, known token formats, PEM keys, and Shannon entropy) before writing `--trace` logs (`0600`) or forwarding child stderr.
+It does five things:
 
-## Install / Build
+- Audits startup tool-schema token cost using `cl100k_base` (labeled as `~` estimates) with short SHA-256 digests and lock status.
+- Pins `{name, title, description, inputSchema, outputSchema, annotations, _meta}` with RFC 8785 (JCS) canonical JSON and SHA-256 in `mcp.lock`, with optional Ed25519 signing.
+- Enforces `--allow` on both `tools/list` responses and outbound `tools/call` requests, with optional `--block-destructive` command filtering and `--sandbox` (macOS `sandbox-exec`).
+- Redacts secrets in headers, URLs (queries, fragments, userinfo, nested `redirect_uri`), JSON batch arrays, known token prefixes, PEM keys, and high-entropy strings before writing `--trace` logs (`0600`) or child stderr.
+- Supports `--slim` mode to replace `tools/list` with `search_tools` and `call_tool` on startup.
 
-Download static release binaries (macOS, Linux, Windows, `amd64`/`arm64`) from [GitHub Releases](https://github.com/sshloktiwarii/mcpguard/releases), or build from source:
+## Install
+
+Download static binaries for macOS, Linux, and Windows (`amd64` and `arm64`) from [GitHub Releases](https://github.com/sshloktiwarii/mcpguard/releases), or build from source with Go 1.25+:
 
 ```bash
 go build -o mcpguard ./cmd/mcpguard
 ```
 
-## Quickstart
+## Usage
 
 ```bash
-# Audit startup token cost (always exits 0; use verify to gate CI)
+# Audit startup token cost (exits 0; use verify to gate CI)
 mcpguard audit --lock-file mcp.lock -- python -m my_mcp_server
 mcpguard audit --format json --lock-file mcp.lock -- python -m my_mcp_server
 
@@ -26,29 +29,29 @@ mcpguard audit --format json --lock-file mcp.lock -- python -m my_mcp_server
 mcpguard lock -- python -m my_mcp_server
 mcpguard lock --update read_file -- python -m my_mcp_server
 
-# CI drift gate (fails closed on missing/empty lockfile or any mutation)
+# Verify tools/list against mcp.lock (exits 1 on drift or missing/empty lockfile)
 mcpguard verify --format sarif --header "Authorization: Bearer $TOKEN" --url https://api.example.com/mcp
 
-# Auto-wrap Claude Desktop, Cursor, or VS Code MCP configs (with .mcpguard.bak backup)
+# Generate Ed25519 keys, sign mcp.lock, and verify the signature
+mcpguard keygen --out mcpguard
+mcpguard lock --sign-key mcpguard.key -- python -m my_mcp_server
+mcpguard verify --pub-key mcpguard.pub -- python -m my_mcp_server
+
+# Wrap Claude Desktop, Cursor, or VS Code MCP configs (writes a .mcpguard.bak backup)
 mcpguard init --dry-run
 mcpguard init --lock
 mcpguard init --bin /usr/local/bin/mcpguard --config ~/.cursor/mcp.json
 mcpguard init --undo
 
-# Generate Ed25519 keys, sign mcp.lock, and verify signature
-mcpguard keygen --out mcpguard
-mcpguard lock --sign-key mcpguard.key -- python -m my_mcp_server
-mcpguard verify --pub-key mcpguard.pub -- python -m my_mcp_server
-
-# Transparent 2-way proxy (with optional --slim, --sandbox, --merkle, --block-destructive)
+# Run the proxy with allowlisting, slim mode, Merkle-chained tracing, and destructive command blocking
 mcpguard wrap --slim --allow read_file --trace trace.jsonl --merkle --block-destructive -- python -m my_mcp_server
 mcpguard wrap --sandbox -- npx -y @modelcontextprotocol/server-filesystem /tmp
 mcpguard trace-verify --trace trace.jsonl
 ```
 
-## Real Output
+## Sample audit output
 
-`mcpguard audit -- npx -y @modelcontextprotocol/server-filesystem /tmp`:
+`mcpguard audit -- npx -y @modelcontextprotocol/server-filesystem /tmp`
 
 ```text
 TOOL                      | EST. TOKENS (cl100k_base) | SHA-256      | STATUS
@@ -75,11 +78,11 @@ write_file                |                      ~217 | 46079661b497 | OK
 Total: ~4,842 tok (est., cl100k_base) across 18 tools
 ```
 
-### Live Public MCP Server Benchmark (`./scripts/bench_servers.sh`)
+## Public server benchmarks
 
-Measured across 8 live Node (`npx`) and Python (`uvx`) MCP servers (`sqlite` and `postgres` require DB args/URLs):
+Measured with `mcpguard audit --format json` across 8 public Node (`npx`) and Python (`uvx`) MCP servers (`sqlite` and `postgres` require database arguments):
 
-| Server | Tools | Est. Tokens (cl100k_base) |
+| Server | Tools | Est. tokens (`cl100k_base`) |
 | --- | ---: | ---: |
 | `everything` | 16 | ~11,918 |
 | `filesystem` | 18 | ~4,842 |
@@ -90,12 +93,12 @@ Measured across 8 live Node (`npx`) and Python (`uvx`) MCP servers (`sqlite` and
 | `puppeteer` | 7 | ~516 |
 | `fetch` | 1 | ~309 |
 
-## Exit Codes
+## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | `0` | OK |
-| `1` | Schema drift, missing/empty lockfile, or blocked policy |
+| `1` | Schema drift, missing/empty lockfile, invalid signature, broken trace chain, or blocked policy |
 | `2` | Configuration or transport error |
 
 ## Development
@@ -107,14 +110,15 @@ make bench
 make build
 ```
 
-## Security Invariants
+## Security guarantees
 
-1. Zero cloud egress, telemetry, or relay endpoints.
-2. Unbuffered SSE/Streamable HTTP streaming with bounded frame/body limits (10 MiB, fail closed).
-3. Fail-closed verification on missing/empty `mcp.lock`, duplicate JSON keys, and duplicate tool names.
-4. Trace files opened with mode `0600`; all trace and child stderr bytes pass through `internal/redact`.
-5. Honest token labeling (`~` and `cl100k_base` est.) on every row and total.
+- Zero cloud egress, telemetry, or relay endpoints.
+- Unbuffered SSE and Streamable HTTP streaming with a 10 MiB per-frame/body cap (fails closed).
+- Same-origin checks on SSE `event: endpoint` updates and HTTP redirects.
+- Fail-closed verification on missing or empty `mcp.lock`, server mismatch, duplicate JSON keys, and duplicate tool names.
+- Trace files are opened with mode `0600`. Trace logs, stored `mcp.lock` schemas, and child stderr pass through `internal/redact`.
+- Token counts include `~` and `cl100k_base` so estimates are not mistaken for exact model counts.
 
 ## License
 
-MIT — © 2026 Shlok Tiwari
+MIT. Copyright (c) 2026 Shlok Tiwari.
