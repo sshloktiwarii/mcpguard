@@ -277,6 +277,18 @@ func runWrap(args []string) int {
 	// Wait for clean child exit before canceling CommandContext, avoiding spurious "context canceled".
 	closeErr := trans.Close()
 	cancel()
+
+	if traceWriter != nil {
+		if stats := gate.Telemetry(); len(stats) > 0 {
+			summary, err := json.Marshal(map[string]interface{}{
+				"type":      "mcpguard_telemetry",
+				"telemetry": stats,
+			})
+			if err == nil {
+				_, _ = fmt.Fprintf(traceWriter, "%s\n", redact.NewRedactor().Redact(summary))
+			}
+		}
+	}
 	if runErr == nil && !killedBySignal {
 		runErr = closeErr
 	}

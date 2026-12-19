@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version: "stable"
       - run: go vet ./...
       - run: go test -v -race -timeout 10s ./...
       - run: go test -run=^$ -bench=BenchmarkFramingLatency -benchmem ./internal/transport

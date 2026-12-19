@@ -31,7 +31,7 @@ func TestPatchAndUndoMCPConfig(t *testing.T) {
 	}
 
 	// Dry-run does not touch disk.
-	n, err := patchMCPConfig(cfgPath, true)
+	n, err := patchMCPConfig(cfgPath, "/usr/local/bin/mcpguard", false, true)
 	if err != nil || n != 1 {
 		t.Fatalf("dry-run expected 1 wrapped, got n=%d err=%v", n, err)
 	}
@@ -39,8 +39,8 @@ func TestPatchAndUndoMCPConfig(t *testing.T) {
 		t.Fatal("dry-run must not create backup")
 	}
 
-	// Real patch wraps only "fs", creates backup, preserves env and remote.
-	n, err = patchMCPConfig(cfgPath, false)
+	// Real patch wraps only "fs" with explicit absolute path, creates backup, preserves env and remote.
+	n, err = patchMCPConfig(cfgPath, "/usr/local/bin/mcpguard", false, false)
 	if err != nil || n != 1 {
 		t.Fatalf("patch expected 1 wrapped, got n=%d err=%v", n, err)
 	}
@@ -53,15 +53,15 @@ func TestPatchAndUndoMCPConfig(t *testing.T) {
 		t.Fatalf("parse patched: %v", err)
 	}
 	fsEntry := parsed["mcpServers"]["fs"]
-	if fsEntry["command"] != "mcpguard" {
-		t.Fatalf("expected mcpguard command, got %v", fsEntry["command"])
+	if fsEntry["command"] != "/usr/local/bin/mcpguard" {
+		t.Fatalf("expected /usr/local/bin/mcpguard command, got %v", fsEntry["command"])
 	}
 	if envMap, _ := fsEntry["env"].(map[string]interface{}); envMap["FOO"] != "bar" {
 		t.Fatalf("env not preserved: %v", fsEntry["env"])
 	}
 
 	// Idempotent re-run wraps 0 servers.
-	n, err = patchMCPConfig(cfgPath, false)
+	n, err = patchMCPConfig(cfgPath, "/usr/local/bin/mcpguard", false, false)
 	if err != nil || n != 0 {
 		t.Fatalf("second run expected 0 wrapped, got n=%d err=%v", n, err)
 	}

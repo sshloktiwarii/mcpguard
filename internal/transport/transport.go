@@ -378,8 +378,12 @@ func (tr *IDTracker) PopEntry(rawID interface{}, isErr bool) (TrackedCall, bool)
 		st.errors++
 	}
 	const maxSamples = 1024
+	sample := time.Since(call.StartTime)
 	if len(st.latencies) < maxSamples {
-		st.latencies = append(st.latencies, time.Since(call.StartTime))
+		st.latencies = append(st.latencies, sample)
+	} else {
+		// Ring overwrite keeps percentiles reflecting recent calls.
+		st.latencies[(st.calls-1)%maxSamples] = sample
 	}
 	return call, true
 }

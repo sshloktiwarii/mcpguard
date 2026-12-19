@@ -32,6 +32,8 @@ func runInit(args []string) int {
 	fs.SetOutput(os.Stderr)
 
 	configPath := fs.String("config", "", "Path to MCP client JSON config (auto-detects existing configs if omitted)")
+	binPath := fs.String("bin", "", "Absolute path to mcpguard binary (defaults to current executable)")
+	doLock := fs.Bool("lock", false, "Also pin each newly wrapped server into mcp.lock")
 	undo := fs.Bool("undo", false, "Restore config from its .mcpguard.bak backup")
 	dryRun := fs.Bool("dry-run", false, "Preview changes without writing files")
 
@@ -54,6 +56,16 @@ func runInit(args []string) int {
 		}
 	}
 
+	exe := *binPath
+	if exe == "" {
+		resolved, err := os.Executable()
+		if err != nil {
+			exe = "mcpguard"
+		} else {
+			exe = resolved
+		}
+	}
+
 	for _, path := range targets {
 		if *undo {
 			if err := restoreMCPConfig(path, *dryRun); err != nil {
@@ -62,22 +74,22 @@ func runInit(args []string) int {
 			}
 			continue
 		}
-		n, err := patchMCPConfig(path, *dryRun)
+		n, err := patchMCPConfig(path, exe, *doLock, *dryRun)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "init %s: %v\n", path, err)
 			return ExitConfigOrTransportError
 		}
 		if *dryRun {
-			fmt.Printf("[dry-run] %s: would wrap %d server(s)\n", path, n)
+			fmt.Printf("[dry-run] %s: would wrap %d server(s) with %s\n", path, n, exe)
 		} else {
-			fmt.Printf("%s: wrapped %d server(s) (backup: %s%s)\n", path, n, path, backupSuffix)
+			fmt.Printf("%s: wrapped %d server(s) with %s (backup: %s%s)\n", path, n, exe, path, backupSuffix)
 		}
 	}
 	return ExitOK
 }
 
-// patchMCPConfig wraps un-wrapped stdio entries in mcpServers (or VS Code "servers") with mcpguard wrap --.
-func patchMCPConfig(path string, dryRun bool) (int, error) {
+// patchMCPConfig wraps un-wrapped stdio entries in mcpServers (or VS Code "servers") with mcpguardPath wrap --.
+func patchMCPConfig(path, mcpguardPath string, doLock, dryRun bool) (int, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return 0, err
@@ -98,7 +110,7 @@ func patchMCPConfig(path string, dryRun bool) (int, error) {
 	}
 
 	wrapped := 0
-	for _, entry := range servers {
+	for name, entry := range servers {
 		srv, ok := entry.(map[string]interface{})
 		if !ok {
 			continue
@@ -112,9 +124,17 @@ func patchMCPConfig(path string, dryRun bool) (int, error) {
 		newArgs = append(newArgs, "wrap", "--", cmd)
 		newArgs = append(newArgs, origArgs...)
 
-		srv["command"] = "mcpguard"
+		srv["command"] = mcpguardPath
 		srv["args"] = newArgs
 		wrapped++
+
+		if doLock && !dryRun {
+			lockArgs := append([]string{"lock", "--"}, cmd)
+			lockArgs = append(lockArgs, origArgs...)
+			if code := runLock(lockArgs[1:]); code != ExitOK {
+				return wrapped, fmt.Errorf("lock server %q exited with code %d", name, code)
+			}
+		}
 	}
 
 	if dryRun || wrapped == 0 {
