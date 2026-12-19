@@ -68,6 +68,20 @@ write_file                |                      ~217 | 46079661b497 | OK
 Total: ~4,842 tok (est., cl100k_base) across 18 tools
 ```
 
+### Live Public MCP Server Benchmark (`./scripts/bench_servers.sh`)
+
+Measured across 7 live Node (`npx`) and Python (`uvx`) MCP servers (`sqlite` and `postgres` require DB args/URLs):
+
+| Server | Tools | Est. Tokens (cl100k_base) |
+| --- | ---: | ---: |
+| `filesystem` | 18 | ~4,842 |
+| `memory` | 9 | ~3,338 |
+| `git` | 15 | ~2,440 |
+| `time` | 3 | ~971 |
+| `sequential-thinking` | 1 | ~606 |
+| `puppeteer` | 7 | ~516 |
+| `fetch` | 1 | ~309 |
+
 ## Exit Codes
 
 | Code | Meaning |
