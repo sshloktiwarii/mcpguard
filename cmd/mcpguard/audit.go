@@ -27,11 +27,12 @@ func runAudit(args []string) int {
 		return ExitConfigOrTransportError
 	}
 
-	data, err := fetchToolsList(*urlFlag, hdrs.headers, fs.Args())
+	cat, err := fetchServerCatalog(*urlFlag, hdrs.headers, fs.Args())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to get tools/list: %v\n", err)
 		return ExitConfigOrTransportError
 	}
+	data := cat.Tools
 
 	schemas, err := lock.ExtractToolsFromResponse(data)
 	if err != nil {
@@ -93,6 +94,14 @@ func runAudit(args []string) int {
 		}
 	default:
 		fmt.Println(estimator.FormatTableWithLock(hashes, statuses))
+		if len(cat.Prompts) > 0 {
+			pTok, _ := estimator.CountBytes(cat.Prompts)
+			fmt.Printf("Prompts: ~%d tok (est., cl100k_base)\n", pTok)
+		}
+		if len(cat.Resources) > 0 {
+			rTok, _ := estimator.CountBytes(cat.Resources)
+			fmt.Printf("Resources: ~%d tok (est., cl100k_base)\n", rTok)
+		}
 	}
 
 	return ExitOK

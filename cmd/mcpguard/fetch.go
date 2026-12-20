@@ -17,17 +17,111 @@ import (
 	"strings"
 )
 
+// ServerCatalog holds the tools/list response and optional prompts/list and resources/list responses.
+type ServerCatalog struct {
+	Tools     []byte
+	Prompts   []byte
+	Resources []byte
+}
+
 func fetchToolsList(urlFlag string, headers http.Header, cmdArgs []string) ([]byte, error) {
+	cat, err := fetchServerCatalog(urlFlag, headers, cmdArgs)
+	if err != nil {
+		return nil, err
+	}
+	return cat.Tools, nil
+}
+
+func fetchServerCatalog(urlFlag string, headers http.Header, cmdArgs []string) (*ServerCatalog, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultRPCTimeout)
 	defer cancel()
 
 	if urlFlag != "" {
-		return fetchToolsListHTTP(ctx, urlFlag, headers)
+		return fetchServerCatalogHTTP(ctx, urlFlag, headers)
 	}
 	if len(cmdArgs) == 0 {
 		return nil, errors.New("missing command after -- (or use --url)")
 	}
-	return fetchToolsListStdio(ctx, cmdArgs)
+	return fetchServerCatalogStdio(ctx, cmdArgs)
+}
+
+func rpcListRequestJSON(id int, method, cursor string) []byte {
+	params := map[string]interface{}{}
+	if cursor != "" {
+		params["cursor"] = cursor
+	}
+	b, _ := json.Marshal(map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	})
+	return b
+}
+
+func extractCapabilities(initResp []byte) (hasPrompts, hasResources bool) {
+	var msg struct {
+		Result struct {
+			Capabilities struct {
+				Prompts   json.RawMessage `json:"prompts"`
+				Resources json.RawMessage `json:"resources"`
+			} `json:"capabilities"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(initResp, &msg); err != nil {
+		return false, false
+	}
+	p := strings.TrimSpace(string(msg.Result.Capabilities.Prompts))
+	r := strings.TrimSpace(string(msg.Result.Capabilities.Resources))
+	return p != "" && p != "null", r != "" && r != "null"
+}
+
+func isMethodNotFound(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "-32601")
+}
+
+func mergeResourceResponses(resourcesResp, templatesResp []byte) []byte {
+	if len(resourcesResp) == 0 && len(templatesResp) == 0 {
+		return nil
+	}
+	result := map[string]interface{}{}
+	if len(resourcesResp) > 0 {
+		if decoded, err := lock.DecodeStrictJSON(resourcesResp); err == nil {
+			if msg, ok := decoded.(map[string]interface{}); ok {
+				if res, ok := msg["result"].(map[string]interface{}); ok {
+					if arr, ok := res["resources"]; ok {
+						result["resources"] = arr
+					}
+					if arr, ok := res["resourceTemplates"]; ok {
+						result["resourceTemplates"] = arr
+					}
+				}
+			}
+		}
+	}
+	if len(templatesResp) > 0 {
+		if decoded, err := lock.DecodeStrictJSON(templatesResp); err == nil {
+			if msg, ok := decoded.(map[string]interface{}); ok {
+				if res, ok := msg["result"].(map[string]interface{}); ok {
+					if arr, ok := res["resourceTemplates"]; ok {
+						result["resourceTemplates"] = arr
+					}
+				}
+			}
+		}
+	}
+	if len(result) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result":  result,
+	})
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 }
 
 func initRequestJSON(id int) []byte {
@@ -148,7 +242,7 @@ func readStdioResponseForID(r *bufio.Reader, wantID int) ([]byte, error) {
 	}
 }
 
-func fetchToolsListStdio(ctx context.Context, cmdArgs []string) ([]byte, error) {
+func fetchServerCatalogStdio(ctx context.Context, cmdArgs []string) (*ServerCatalog, error) {
 	cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
 	redactor := redact.NewRedactor()
 
@@ -192,9 +286,11 @@ func fetchToolsListStdio(ctx context.Context, cmdArgs []string) ([]byte, error) 
 	if err := sendLine(initRequestJSON(1)); err != nil {
 		return nil, formatErr("send initialize", err)
 	}
-	if _, err := readStdioResponseForID(reader, 1); err != nil {
+	initResp, err := readStdioResponseForID(reader, 1)
+	if err != nil {
 		return nil, formatErr("read initialize response", err)
 	}
+	hasPrompts, hasResources := extractCapabilities(initResp)
 	if err := sendLine(initializedNotifJSON()); err != nil {
 		return nil, formatErr("send notifications/initialized", err)
 	}
@@ -229,10 +325,40 @@ func fetchToolsListStdio(ctx context.Context, cmdArgs []string) ([]byte, error) 
 		}
 	}
 
-	return mergeToolsPages(pages)
+	toolsData, err := mergeToolsPages(pages)
+	if err != nil {
+		return nil, err
+	}
+	cat := &ServerCatalog{Tools: toolsData}
+
+	callOptional := func(method string) []byte {
+		id := nextID
+		nextID++
+		if err := sendLine(rpcListRequestJSON(id, method, "")); err != nil {
+			return nil
+		}
+		resp, err := readStdioResponseForID(reader, id)
+		if err != nil {
+			if isMethodNotFound(err) {
+				return nil
+			}
+			return nil
+		}
+		return resp
+	}
+	nextID++
+	if hasPrompts {
+		cat.Prompts = callOptional("prompts/list")
+	}
+	if hasResources {
+		resResp := callOptional("resources/list")
+		tmplResp := callOptional("resources/templates/list")
+		cat.Resources = mergeResourceResponses(resResp, tmplResp)
+	}
+	return cat, nil
 }
 
-func fetchToolsListHTTP(ctx context.Context, rawURL string, headers http.Header) ([]byte, error) {
+func fetchServerCatalogHTTP(ctx context.Context, rawURL string, headers http.Header) (*ServerCatalog, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse URL: %w", err)
@@ -331,9 +457,11 @@ func fetchToolsListHTTP(ctx context.Context, rawURL string, headers http.Header)
 		return body, nil
 	}
 
-	if _, err := postRPC(initRequestJSON(1), 1, false); err != nil {
+	initResp, err := postRPC(initRequestJSON(1), 1, false)
+	if err != nil {
 		return nil, fmt.Errorf("initialize: %w", err)
 	}
+	hasPrompts, hasResources := extractCapabilities(initResp)
 	if _, err := postRPC(initializedNotifJSON(), 0, true); err != nil {
 		return nil, fmt.Errorf("notifications/initialized: %w", err)
 	}
@@ -365,5 +493,32 @@ func fetchToolsListHTTP(ctx context.Context, rawURL string, headers http.Header)
 		}
 	}
 
-	return mergeToolsPages(pages)
+	toolsData, err := mergeToolsPages(pages)
+	if err != nil {
+		return nil, err
+	}
+	cat := &ServerCatalog{Tools: toolsData}
+
+	callOptional := func(method string) []byte {
+		id := nextID
+		nextID++
+		resp, err := postRPC(rpcListRequestJSON(id, method, ""), id, false)
+		if err != nil {
+			if isMethodNotFound(err) {
+				return nil
+			}
+			return nil
+		}
+		return resp
+	}
+	nextID++
+	if hasPrompts {
+		cat.Prompts = callOptional("prompts/list")
+	}
+	if hasResources {
+		resResp := callOptional("resources/list")
+		tmplResp := callOptional("resources/templates/list")
+		cat.Resources = mergeResourceResponses(resResp, tmplResp)
+	}
+	return cat, nil
 }

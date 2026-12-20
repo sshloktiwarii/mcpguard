@@ -26,11 +26,12 @@ func runVerify(args []string) int {
 		return ExitConfigOrTransportError
 	}
 
-	data, err := fetchToolsList(*urlFlag, hdrs.headers, fs.Args())
+	cat, err := fetchServerCatalog(*urlFlag, hdrs.headers, fs.Args())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to get tools/list: %v\n", err)
 		return ExitConfigOrTransportError
 	}
+	data := cat.Tools
 
 	mgr := lock.NewLockManager(*lockFile)
 	mgr.SetServer(serverIdentity(*urlFlag, fs.Args()))
@@ -40,7 +41,7 @@ func runVerify(args []string) int {
 			return ExitDriftOrBlocked
 		}
 	}
-	res, err := mgr.VerifyDetailed(data)
+	res, err := mgr.VerifyDetailedWithSections(data, cat.Prompts, cat.Resources)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Verify failed: %v\n", err)
 		return ExitConfigOrTransportError

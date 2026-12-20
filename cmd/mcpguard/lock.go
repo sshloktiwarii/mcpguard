@@ -51,11 +51,12 @@ func runLock(args []string) int {
 		return ExitConfigOrTransportError
 	}
 
-	data, err := fetchToolsList(*urlFlag, hdrs.headers, fs.Args())
+	cat, err := fetchServerCatalog(*urlFlag, hdrs.headers, fs.Args())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to get tools/list: %v\n", err)
 		return ExitConfigOrTransportError
 	}
+	data := cat.Tools
 
 	mgr := lock.NewLockManager(*lockFile)
 	mgr.SetServer(serverIdentity(*urlFlag, fs.Args()))
@@ -79,7 +80,7 @@ func runLock(args []string) int {
 		return ExitOK
 	}
 
-	added, modified, removed, err := mgr.Lock(data)
+	added, modified, removed, err := mgr.LockSections(data, cat.Prompts, cat.Resources)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Lock failed: %v\n", err)
 		return ExitConfigOrTransportError

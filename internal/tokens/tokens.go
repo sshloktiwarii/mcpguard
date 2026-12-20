@@ -47,6 +47,15 @@ func NewEstimator() (*Estimator, error) {
 	}, nil
 }
 
+// CountBytes returns the estimated cl100k_base token count for raw bytes.
+func (e *Estimator) CountBytes(b []byte) (int, error) {
+	ids, _, err := e.enc.Encode(string(b))
+	if err != nil {
+		return 0, err
+	}
+	return len(ids), nil
+}
+
 // ProcessFrame extracts tools from a tools/list response, deduplicating repeated tool names.
 func (e *Estimator) ProcessFrame(data []byte) {
 	var msg map[string]interface{}
