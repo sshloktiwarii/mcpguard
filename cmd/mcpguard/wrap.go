@@ -33,6 +33,7 @@ func runWrap(args []string) int {
 	sandboxMode := fs.Bool("sandbox", false, "Run stdio server inside macOS Seatbelt (sandbox-exec) or Linux bubblewrap (bwrap) sandbox")
 	pubKeyPath := fs.String("pub-key", "", "Ed25519 public key to verify mcp.lock signature")
 	allowlist := fs.String("allow", "", "Comma-separated tool allowlist")
+	configPath := fs.String("config", "", "Path to multi-server mcpServers JSON config")
 	urlFlag := fs.String("url", "", "HTTP/SSE endpoint URL")
 	lockFile := fs.String("lock-file", "mcp.lock", "Path to mcp.lock")
 	var hdrs headerFlags
@@ -106,6 +107,15 @@ func runWrap(args []string) int {
 		transport.WithStderrOut(os.Stderr),
 		transport.WithGate(gate),
 		transport.WithFrameChannel(false),
+	}
+
+	if *configPath != "" {
+		cfg, cfgErr := transport.LoadMultiServerConfig(*configPath)
+		if cfgErr != nil {
+			fmt.Fprintf(os.Stderr, "Failed to load --config %q: %v\n", *configPath, cfgErr)
+			return ExitConfigOrTransportError
+		}
+		return runMultiWrap(ctx, cfg, gate, traceWriter, *sandboxMode, os.Stdin, os.Stdout)
 	}
 
 	var trans transport.Transport
