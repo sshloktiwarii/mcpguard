@@ -84,10 +84,16 @@ func buildVerifySARIF(res *lock.VerifyResult) map[string]interface{} {
 		})
 	}
 	for _, d := range res.Diffs {
+		label := "Tool"
+		if d.Kind == "prompt" {
+			label = "Prompt"
+		} else if d.Kind == "resource" {
+			label = "Resource"
+		}
 		results = append(results, map[string]interface{}{
 			"ruleId":  "mcpguard/schema-drift",
 			"level":   "error",
-			"message": map[string]string{"text": fmt.Sprintf("Tool %q %s\n%s", d.Name, d.Status, d.Diff)},
+			"message": map[string]string{"text": fmt.Sprintf("%s %q %s\n%s", label, d.Name, d.Status, d.Diff)},
 			"locations": []map[string]interface{}{
 				{"physicalLocation": map[string]interface{}{"artifactLocation": map[string]string{"uri": res.LockFile}}},
 			},

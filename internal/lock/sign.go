@@ -73,6 +73,26 @@ func (lf *LockFile) signingPayload() ([]byte, error) {
 		"server":  lf.Server,
 		"tools":   tools,
 	}
+	if len(lf.Prompts) > 0 {
+		prompts := make([]interface{}, 0, len(lf.Prompts))
+		for _, p := range lf.Prompts {
+			prompts = append(prompts, map[string]interface{}{
+				"name": p.Name,
+				"hash": p.Hash,
+			})
+		}
+		obj["prompts"] = prompts
+	}
+	if len(lf.Resources) > 0 {
+		resources := make([]interface{}, 0, len(lf.Resources))
+		for _, r := range lf.Resources {
+			resources = append(resources, map[string]interface{}{
+				"name": r.Name,
+				"hash": r.Hash,
+			})
+		}
+		obj["resources"] = resources
+	}
 	if lf.KeyID != "" {
 		obj["key_id"] = lf.KeyID
 	}

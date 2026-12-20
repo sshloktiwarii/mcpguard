@@ -38,19 +38,29 @@ type LockEntry struct {
 	Schema ToolSchema `json:"schema"`
 }
 
-// LockFile represents the mcp.lock file format.
-type LockFile struct {
-	Version   string      `json:"version"`
-	Server    string      `json:"server,omitempty"`
-	Signature string      `json:"signature,omitempty"`
-	KeyID     string      `json:"key_id,omitempty"`
-	SignedAt  string      `json:"signed_at,omitempty"`
-	ExpiresAt string      `json:"expires_at,omitempty"`
-	Tools     []LockEntry `json:"tools"`
+// GenericEntry represents a single pinned prompt or resource in mcp.lock.
+type GenericEntry struct {
+	Name   string                 `json:"name"`
+	Hash   string                 `json:"hash"`
+	Schema map[string]interface{} `json:"schema"`
 }
 
-// ToolDiff describes a single added, removed, or mutated tool.
+// LockFile represents the mcp.lock file format.
+type LockFile struct {
+	Version   string         `json:"version"`
+	Server    string         `json:"server,omitempty"`
+	Signature string         `json:"signature,omitempty"`
+	KeyID     string         `json:"key_id,omitempty"`
+	SignedAt  string         `json:"signed_at,omitempty"`
+	ExpiresAt string         `json:"expires_at,omitempty"`
+	Tools     []LockEntry    `json:"tools"`
+	Prompts   []GenericEntry `json:"prompts,omitempty"`
+	Resources []GenericEntry `json:"resources,omitempty"`
+}
+
+// ToolDiff describes a single added, removed, or mutated tool, prompt, or resource.
 type ToolDiff struct {
+	Kind   string `json:"kind,omitempty"` // "tool", "prompt", "resource"
 	Name   string `json:"name"`
 	Status string `json:"status"` // "added", "removed", "modified"
 	Diff   string `json:"diff"`
@@ -58,11 +68,13 @@ type ToolDiff struct {
 
 // VerifyResult contains structured verification output for text, JSON, and SARIF reporting.
 type VerifyResult struct {
-	Passed    bool       `json:"passed"`
-	LockFile  string     `json:"lockFile"`
-	ToolCount int        `json:"toolCount"`
-	Diffs     []ToolDiff `json:"diffs"`
-	Message   string     `json:"message"`
+	Passed        bool       `json:"passed"`
+	LockFile      string     `json:"lockFile"`
+	ToolCount     int        `json:"toolCount"`
+	PromptCount   int        `json:"promptCount,omitempty"`
+	ResourceCount int        `json:"resourceCount,omitempty"`
+	Diffs         []ToolDiff `json:"diffs"`
+	Message       string     `json:"message"`
 }
 
 // LockManager manages mcp.lock I/O, canonical hashing, and verification.
@@ -364,12 +376,144 @@ func toolCanonicalMap(tool ToolSchema) map[string]interface{} {
 
 // HashToolSchema computes the SHA-256 hex digest of a tool's RFC 8785 canonical JSON.
 func HashToolSchema(tool ToolSchema) (string, error) {
-	canonicalBytes, err := CanonicalizeJSON(toolCanonicalMap(tool))
+	return HashCanonicalMap(toolCanonicalMap(tool))
+}
+
+// HashCanonicalMap computes the SHA-256 hex digest of a map's RFC 8785 canonical JSON.
+func HashCanonicalMap(m map[string]interface{}) (string, error) {
+	canonicalBytes, err := CanonicalizeJSON(m)
 	if err != nil {
 		return "", err
 	}
 	hash := sha256.Sum256(canonicalBytes)
 	return hex.EncodeToString(hash[:]), nil
+}
+
+func redactGenericSchema(m map[string]interface{}) map[string]interface{} {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return m
+	}
+	redacted := redact.NewRedactor().Redact(raw)
+	var out map[string]interface{}
+	if err := json.Unmarshal(redacted, &out); err != nil {
+		return m
+	}
+	return out
+}
+
+// ExtractPromptsFromResponse extracts and hashes prompt entries from a prompts/list JSON-RPC response.
+func ExtractPromptsFromResponse(data []byte) ([]GenericEntry, error) {
+	return extractGenericSection(data, "prompts", []string{"name"})
+}
+
+// ExtractResourcesFromResponse extracts and hashes resource and resourceTemplate entries from a resources/list response.
+func ExtractResourcesFromResponse(data []byte) ([]GenericEntry, error) {
+	decoded, err := DecodeStrictJSON(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid JSON in resources/list response: %w", err)
+	}
+	msg, ok := decoded.(map[string]interface{})
+	if !ok {
+		return nil, errors.New("resources/list response must be a JSON object")
+	}
+	result, ok := msg["result"].(map[string]interface{})
+	if !ok {
+		return nil, errors.New("no result object in response")
+	}
+	var entries []GenericEntry
+	seen := make(map[string]struct{})
+	for _, field := range []string{"resources", "resourceTemplates"} {
+		rawArr, exists := result[field]
+		if !exists || rawArr == nil {
+			continue
+		}
+		items, ok := rawArr.([]interface{})
+		if !ok {
+			return nil, fmt.Errorf("%s in result must be an array", field)
+		}
+		for i, item := range items {
+			m, ok := item.(map[string]interface{})
+			if !ok {
+				return nil, fmt.Errorf("%s entry at index %d is not a JSON object", field, i)
+			}
+			key := pickKey(m, []string{"uri", "uriTemplate", "name"})
+			if key == "" {
+				return nil, fmt.Errorf("%s entry at index %d missing valid uri/uriTemplate/name", field, i)
+			}
+			if _, dup := seen[key]; dup {
+				return nil, fmt.Errorf("duplicate resource %q in resources/list", key)
+			}
+			seen[key] = struct{}{}
+			hash, err := HashCanonicalMap(m)
+			if err != nil {
+				return nil, err
+			}
+			entries = append(entries, GenericEntry{
+				Name:   key,
+				Hash:   hash,
+				Schema: redactGenericSchema(m),
+			})
+		}
+	}
+	if entries == nil {
+		return nil, errors.New("no resources array in result")
+	}
+	return entries, nil
+}
+
+func extractGenericSection(data []byte, field string, keyFields []string) ([]GenericEntry, error) {
+	decoded, err := DecodeStrictJSON(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid JSON in %s response: %w", field, err)
+	}
+	msg, ok := decoded.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("%s response must be a JSON object", field)
+	}
+	result, ok := msg["result"].(map[string]interface{})
+	if !ok {
+		return nil, errors.New("no result object in response")
+	}
+	items, ok := result[field].([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("no %s array in result", field)
+	}
+	entries := make([]GenericEntry, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for i, item := range items {
+		m, ok := item.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("%s entry at index %d is not a JSON object", field, i)
+		}
+		key := pickKey(m, keyFields)
+		if key == "" {
+			return nil, fmt.Errorf("%s entry at index %d missing valid key", field, i)
+		}
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("duplicate %s entry %q", field, key)
+		}
+		seen[key] = struct{}{}
+		hash, err := HashCanonicalMap(m)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, GenericEntry{
+			Name:   key,
+			Hash:   hash,
+			Schema: redactGenericSchema(m),
+		})
+	}
+	return entries, nil
+}
+
+func pickKey(m map[string]interface{}, fields []string) string {
+	for _, f := range fields {
+		if s, ok := m[f].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // ExtractNextCursor returns result.nextCursor from a tools/list response, or "".
@@ -510,6 +654,12 @@ func (m *LockManager) SaveLockFile(lockFile *LockFile) error {
 	sort.Slice(lockFile.Tools, func(i, j int) bool {
 		return lockFile.Tools[i].Name < lockFile.Tools[j].Name
 	})
+	sort.Slice(lockFile.Prompts, func(i, j int) bool {
+		return lockFile.Prompts[i].Name < lockFile.Prompts[j].Name
+	})
+	sort.Slice(lockFile.Resources, func(i, j int) bool {
+		return lockFile.Resources[i].Name < lockFile.Resources[j].Name
+	})
 
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -622,6 +772,180 @@ func (m *LockManager) Lock(data []byte) (added, modified, removed int, err error
 		return 0, 0, 0, err
 	}
 	return added, modified, removed, nil
+}
+
+// LockSections updates tools, and optionally prompts and resources when non-empty.
+func (m *LockManager) LockSections(toolsData, promptsData, resourcesData []byte) (added, modified, removed int, err error) {
+	added, modified, removed, err = m.Lock(toolsData)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if len(promptsData) == 0 && len(resourcesData) == 0 {
+		return added, modified, removed, nil
+	}
+	lf, err := m.LoadLockFile()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if len(promptsData) > 0 {
+		prompts, err := ExtractPromptsFromResponse(promptsData)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		a, mod, rem := countGenericDelta(lf.Prompts, prompts)
+		added += a
+		modified += mod
+		removed += rem
+		lf.Prompts = prompts
+	}
+	if len(resourcesData) > 0 {
+		resources, err := ExtractResourcesFromResponse(resourcesData)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		a, mod, rem := countGenericDelta(lf.Resources, resources)
+		added += a
+		modified += mod
+		removed += rem
+		lf.Resources = resources
+	}
+	if err := m.SaveLockFile(lf); err != nil {
+		return 0, 0, 0, err
+	}
+	return added, modified, removed, nil
+}
+
+func countGenericDelta(prev, next []GenericEntry) (added, modified, removed int) {
+	existing := make(map[string]string, len(prev))
+	for _, e := range prev {
+		existing[e.Name] = e.Hash
+	}
+	for _, e := range next {
+		if h, ok := existing[e.Name]; ok {
+			if h != e.Hash {
+				modified++
+			}
+			delete(existing, e.Name)
+		} else {
+			added++
+		}
+	}
+	return added, modified, len(existing)
+}
+
+func diffGenericSection(kind string, pinned, current []GenericEntry) []ToolDiff {
+	if len(pinned) == 0 && len(current) == 0 {
+		return nil
+	}
+	currMap := make(map[string]GenericEntry, len(current))
+	for _, c := range current {
+		currMap[c.Name] = c
+	}
+	pinMap := make(map[string]GenericEntry, len(pinned))
+	var diffs []ToolDiff
+	for _, p := range pinned {
+		pinMap[p.Name] = p
+		c, ok := currMap[p.Name]
+		if !ok {
+			diffs = append(diffs, ToolDiff{
+				Kind:   kind,
+				Name:   p.Name,
+				Status: "removed",
+				Diff:   unifiedDiff(kind+"/"+p.Name, prettyGenericJSON(p.Schema), ""),
+			})
+			continue
+		}
+		if c.Hash != p.Hash {
+			diffs = append(diffs, ToolDiff{
+				Kind:   kind,
+				Name:   p.Name,
+				Status: "modified",
+				Diff:   unifiedDiff(kind+"/"+p.Name, prettyGenericJSON(p.Schema), prettyGenericJSON(c.Schema)),
+			})
+		}
+	}
+	for name, c := range currMap {
+		if _, ok := pinMap[name]; !ok {
+			diffs = append(diffs, ToolDiff{
+				Kind:   kind,
+				Name:   name,
+				Status: "added",
+				Diff:   unifiedDiff(kind+"/"+name, "", prettyGenericJSON(c.Schema)),
+			})
+		}
+	}
+	return diffs
+}
+
+func prettyGenericJSON(m map[string]interface{}) string {
+	canon, err := CanonicalizeJSON(m)
+	if err != nil {
+		return ""
+	}
+	var out bytes.Buffer
+	if err := json.Indent(&out, canon, "", "  "); err != nil {
+		return string(canon)
+	}
+	return out.String()
+}
+
+// VerifyDetailedWithSections verifies tools plus prompts and resources when pinned in mcp.lock.
+// Existing tools-only lockfiles remain backward compatible when prompts/resources are absent.
+func (m *LockManager) VerifyDetailedWithSections(toolsData, promptsData, resourcesData []byte) (*VerifyResult, error) {
+	res, err := m.VerifyDetailed(toolsData)
+	if err != nil || res == nil {
+		return res, err
+	}
+	lf, err := m.LoadLockFile()
+	if err != nil {
+		return res, nil
+	}
+	if len(lf.Prompts) > 0 {
+		var currPrompts []GenericEntry
+		if len(promptsData) > 0 {
+			currPrompts, err = ExtractPromptsFromResponse(promptsData)
+			if err != nil {
+				return nil, err
+			}
+		}
+		res.PromptCount = len(currPrompts)
+		res.Diffs = append(res.Diffs, diffGenericSection("prompt", lf.Prompts, currPrompts)...)
+	}
+	if len(lf.Resources) > 0 {
+		var currResources []GenericEntry
+		if len(resourcesData) > 0 {
+			currResources, err = ExtractResourcesFromResponse(resourcesData)
+			if err != nil {
+				return nil, err
+			}
+		}
+		res.ResourceCount = len(currResources)
+		res.Diffs = append(res.Diffs, diffGenericSection("resource", lf.Resources, currResources)...)
+	}
+	sort.Slice(res.Diffs, func(i, j int) bool {
+		if res.Diffs[i].Kind != res.Diffs[j].Kind {
+			return res.Diffs[i].Kind < res.Diffs[j].Kind
+		}
+		return res.Diffs[i].Name < res.Diffs[j].Name
+	})
+	res.Passed = len(res.Diffs) == 0 && res.Passed
+	if len(res.Diffs) > 0 {
+		var b strings.Builder
+		for i, d := range res.Diffs {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			label := "Tool"
+			if d.Kind == "prompt" {
+				label = "Prompt"
+			} else if d.Kind == "resource" {
+				label = "Resource"
+			}
+			fmt.Fprintf(&b, "%s %q %s:\n%s", label, d.Name, d.Status, d.Diff)
+		}
+		res.Message = b.String()
+	}
+	return res, nil
 }
 
 // LockUpdate updates (or adds) only toolName in an existing mcp.lock.
