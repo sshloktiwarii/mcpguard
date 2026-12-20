@@ -30,7 +30,7 @@ func runWrap(args []string) int {
 	blockDestructive := fs.Bool("block-destructive", false, "Deprecated: best-effort regex blocking in outbound tools/call")
 	slimMode := fs.Bool("slim", false, "Expose only search_tools and call_tool")
 	redactIO := fs.Bool("redact-io", false, "Redact secrets in live forwarded JSON-RPC payloads")
-	sandboxMode := fs.Bool("sandbox", false, "Run stdio server inside macOS Seatbelt sandbox")
+	sandboxMode := fs.Bool("sandbox", false, "Run stdio server inside macOS Seatbelt (sandbox-exec) or Linux bubblewrap (bwrap) sandbox")
 	pubKeyPath := fs.String("pub-key", "", "Ed25519 public key to verify mcp.lock signature")
 	allowlist := fs.String("allow", "", "Comma-separated tool allowlist")
 	urlFlag := fs.String("url", "", "HTTP/SSE endpoint URL")

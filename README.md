@@ -1,5 +1,8 @@
 # mcpguard
 
+[![CI](https://github.com/sshloktiwarii/mcpguard/actions/workflows/ci.yml/badge.svg)](https://github.com/sshloktiwarii/mcpguard/actions/workflows/ci.yml)
+[![Release](https://github.com/sshloktiwarii/mcpguard/actions/workflows/release.yml/badge.svg)](https://github.com/sshloktiwarii/mcpguard/actions/workflows/release.yml)
+
 Local Go proxy for Model Context Protocol (MCP) servers over stdio, SSE, and Streamable HTTP. It has no cloud relay, telemetry, or external runtime dependencies.
 
 ```text
@@ -13,13 +16,15 @@ $ mcpguard wrap --slim -- npx -y @modelcontextprotocol/server-filesystem /tmp
 # exposes only search_tools + call_tool at startup
 ```
 
+<!-- Optional terminal demo: drop a recorded GIF at docs/demo.gif and reference it here. -->
+
 It does five things:
 
 - Audits startup tool-schema token cost using `cl100k_base` (labeled as `~` estimates) with short SHA-256 digests and lock status.
 - Pins `{name, title, description, inputSchema, outputSchema, annotations, _meta}` with RFC 8785 (JCS) canonical JSON and SHA-256 in `mcp.lock`, with optional Ed25519 signing.
-- Enforces `--allow` on both `tools/list` responses and outbound `tools/call` requests, with optional macOS Seatbelt `--sandbox` (`sandbox-exec`).
-- Redacts secrets in headers, URLs (queries, fragments, userinfo, nested `redirect_uri`), JSON batch arrays, known token prefixes, PEM keys, and high-entropy strings before writing `--trace` logs (`0600`) or child stderr.
-- Supports `--slim` mode to replace `tools/list` with `search_tools` and `call_tool` on startup.
+- Enforces `--allow` on both `tools/list` responses and outbound `tools/call` requests, with optional `--sandbox` using macOS Seatbelt (`sandbox-exec`) or Linux bubblewrap (`bwrap`); network egress is not restricted by default.
+- Redacts secrets in headers, URLs (queries, fragments, userinfo, nested `redirect_uri`), JSON batch arrays, known token prefixes, PEM keys, and high-entropy strings before writing `--trace` logs (`0600`) or child stderr, plus opt-in `--redact-io` for live JSON-RPC payloads.
+- Supports `--slim` mode to replace `tools/list` with `search_tools` and `call_tool` on startup, and opt-in `--warn-destructive` (best-effort regex warning on stderr, off by default, not a security boundary).
 
 ## Install
 
@@ -54,8 +59,9 @@ mcpguard init --lock
 mcpguard init --bin /usr/local/bin/mcpguard --config ~/.cursor/mcp.json
 mcpguard init --undo
 
-# Run the proxy with allowlisting, slim mode, and hash-chained tracing
-mcpguard wrap --slim --allow read_file --trace trace.jsonl --hash-chain -- python -m my_mcp_server
+# Run the proxy with allowlisting, slim mode, live redaction, and hash-chained tracing
+mcpguard wrap --slim --allow read_file --redact-io --warn-destructive --trace trace.jsonl --hash-chain -- python -m my_mcp_server
+# Sandbox stdio servers with macOS Seatbelt (sandbox-exec) or Linux bubblewrap (bwrap); network egress is not restricted by default
 mcpguard wrap --sandbox -- npx -y @modelcontextprotocol/server-filesystem /tmp
 mcpguard trace-verify --trace trace.jsonl
 ```
