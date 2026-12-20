@@ -3,11 +3,14 @@ package lock
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"time"
 )
 
 // GenerateKeypair creates a base64-encoded Ed25519 keypair at privPath (0600) and pubPath (0644).
@@ -65,17 +68,40 @@ func (lf *LockFile) signingPayload() ([]byte, error) {
 			"hash": t.Hash,
 		})
 	}
-	return CanonicalizeJSON(map[string]interface{}{
+	obj := map[string]interface{}{
 		"version": lf.Version,
 		"server":  lf.Server,
 		"tools":   tools,
-	})
+	}
+	if lf.KeyID != "" {
+		obj["key_id"] = lf.KeyID
+	}
+	if lf.SignedAt != "" {
+		obj["signed_at"] = lf.SignedAt
+	}
+	if lf.ExpiresAt != "" {
+		obj["expires_at"] = lf.ExpiresAt
+	}
+	return CanonicalizeJSON(obj)
 }
 
-// Sign signs the lock file's canonical {version, server, tools} payload with priv.
+// KeyFingerprint returns the first 16 hex chars of SHA-256(pub).
+func KeyFingerprint(pub ed25519.PublicKey) string {
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:8])
+}
+
+// Sign signs the lock file's canonical payload (including optional key_id, signed_at, expires_at) with priv.
 func (lf *LockFile) Sign(priv ed25519.PrivateKey) error {
 	if len(priv) != ed25519.PrivateKeySize {
 		return errors.New("invalid ed25519 private key")
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	if lf.KeyID == "" {
+		lf.KeyID = KeyFingerprint(pub)
+	}
+	if lf.SignedAt == "" {
+		lf.SignedAt = time.Now().UTC().Format(time.RFC3339)
 	}
 	payload, err := lf.signingPayload()
 	if err != nil {
@@ -86,13 +112,22 @@ func (lf *LockFile) Sign(priv ed25519.PrivateKey) error {
 	return nil
 }
 
-// VerifySignature verifies the lock file's Ed25519 signature against pub.
+// VerifySignature verifies the lock file's Ed25519 signature against pub and checks expires_at if set.
 func (lf *LockFile) VerifySignature(pub ed25519.PublicKey) error {
 	if lf.Signature == "" {
 		return errors.New("lock file is unsigned")
 	}
 	if len(pub) != ed25519.PublicKeySize {
 		return errors.New("invalid ed25519 public key")
+	}
+	if lf.ExpiresAt != "" {
+		exp, err := time.Parse(time.RFC3339, lf.ExpiresAt)
+		if err != nil {
+			return fmt.Errorf("invalid expires_at %q: %w", lf.ExpiresAt, err)
+		}
+		if time.Now().UTC().After(exp) {
+			return fmt.Errorf("lock file signature expired at %s", lf.ExpiresAt)
+		}
 	}
 	sig, err := base64.StdEncoding.DecodeString(lf.Signature)
 	if err != nil {

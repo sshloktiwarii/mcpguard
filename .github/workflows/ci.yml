@@ -15,6 +15,9 @@ jobs:
           go-version: "stable"
       - run: go vet ./...
       - run: go test -v -race -timeout 10s ./...
+      - run: go test -fuzz=FuzzDecodeStrictJSON -fuzztime=5s ./internal/lock
+      - run: go test -fuzz=FuzzCanonicalizeJSON -fuzztime=5s ./internal/lock
+      - run: go test -fuzz=FuzzRedact -fuzztime=5s ./internal/redact
       - run: go test -run=^$ -bench=BenchmarkFramingLatency -benchmem ./internal/transport
       - run: go build -o mcpguard ./cmd/mcpguard
       - run: ./mcpguard --help

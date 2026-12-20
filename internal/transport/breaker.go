@@ -11,12 +11,12 @@ var ErrCircuitOpen = errors.New("upstream circuit breaker is open")
 
 // CircuitBreaker is a lightweight 3-state (closed/open/half-open) breaker inspired by Argus.
 type CircuitBreaker struct {
-	mu          sync.Mutex
-	threshold   int
-	cooldown    time.Duration
-	failures    int
-	openUntil   time.Time
-	halfOpen    bool
+	mu        sync.Mutex
+	threshold int
+	cooldown  time.Duration
+	failures  int
+	openUntil time.Time
+	halfOpen  bool
 }
 
 // NewCircuitBreaker creates a breaker that opens after threshold consecutive failures.

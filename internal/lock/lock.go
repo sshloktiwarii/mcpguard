@@ -43,6 +43,9 @@ type LockFile struct {
 	Version   string      `json:"version"`
 	Server    string      `json:"server,omitempty"`
 	Signature string      `json:"signature,omitempty"`
+	KeyID     string      `json:"key_id,omitempty"`
+	SignedAt  string      `json:"signed_at,omitempty"`
+	ExpiresAt string      `json:"expires_at,omitempty"`
 	Tools     []LockEntry `json:"tools"`
 }
 

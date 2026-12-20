@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// GenesisHash is the deterministic root hash for sequence 0 (ported from cipher-log/merkle.go).
+// GenesisHash is the deterministic root hash for sequence 0.
 const GenesisHash = "0000000000000000000000000000000000000000000000000000000000000000"
 
 // Entry is a single tamper-evident JSONL trace record.
@@ -39,7 +39,7 @@ type Writer struct {
 	lastHash string
 }
 
-// NewWriter creates a Merkle-chained trace writer starting from GenesisHash.
+// NewWriter creates a SHA-256 hash-chained trace writer starting from GenesisHash.
 func NewWriter(w io.Writer) *Writer {
 	return &Writer{
 		w:        w,

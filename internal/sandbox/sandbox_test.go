@@ -15,10 +15,23 @@ func TestBuildSeatbeltProfile(t *testing.T) {
 		`(deny file-read* (subpath "/Users/test\"user/.ssh"))`,
 		`(deny file-read* (subpath "/Users/test\"user/.aws"))`,
 		`(deny file-read* (subpath "/Users/test\"user/.config/gcloud"))`,
+		`(deny file-read* (subpath "/Users/test\"user/.kube"))`,
+		`(deny file-read* (subpath "/Users/test\"user/.gnupg"))`,
+		`(deny file-read* (subpath "/Users/test\"user/.env"))`,
 		`(deny file-write* (subpath "/Users/test\"user"))`,
 	} {
 		if !strings.Contains(p, want) {
 			t.Errorf("expected %q in profile:\n%s", want, p)
+		}
+	}
+}
+
+func TestBuildBwrapArgs(t *testing.T) {
+	args := BuildBwrapArgs("/home/alice", []string{"echo", "hi"})
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"--ro-bind / /", "--tmpfs /home/alice", "--unshare-pid", "--die-with-parent", "-- echo hi"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected %q in bwrap args: %s", want, joined)
 		}
 	}
 }

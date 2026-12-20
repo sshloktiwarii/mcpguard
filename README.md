@@ -2,11 +2,22 @@
 
 Local Go proxy for Model Context Protocol (MCP) servers over stdio, SSE, and Streamable HTTP. It has no cloud relay, telemetry, or external runtime dependencies.
 
+```text
+$ mcpguard audit -- npx -y @modelcontextprotocol/server-filesystem /tmp
+Total: ~4,842 tok (est., cl100k_base) across 18 tools
+
+$ mcpguard verify -- npx -y @modelcontextprotocol/server-filesystem /tmp
+# 1-word edit in description -> exits 1 (schema drift detected)
+
+$ mcpguard wrap --slim -- npx -y @modelcontextprotocol/server-filesystem /tmp
+# exposes only search_tools + call_tool at startup
+```
+
 It does five things:
 
 - Audits startup tool-schema token cost using `cl100k_base` (labeled as `~` estimates) with short SHA-256 digests and lock status.
 - Pins `{name, title, description, inputSchema, outputSchema, annotations, _meta}` with RFC 8785 (JCS) canonical JSON and SHA-256 in `mcp.lock`, with optional Ed25519 signing.
-- Enforces `--allow` on both `tools/list` responses and outbound `tools/call` requests, with optional `--block-destructive` command filtering and `--sandbox` (macOS `sandbox-exec`).
+- Enforces `--allow` on both `tools/list` responses and outbound `tools/call` requests, with optional macOS Seatbelt `--sandbox` (`sandbox-exec`).
 - Redacts secrets in headers, URLs (queries, fragments, userinfo, nested `redirect_uri`), JSON batch arrays, known token prefixes, PEM keys, and high-entropy strings before writing `--trace` logs (`0600`) or child stderr.
 - Supports `--slim` mode to replace `tools/list` with `search_tools` and `call_tool` on startup.
 
@@ -43,8 +54,8 @@ mcpguard init --lock
 mcpguard init --bin /usr/local/bin/mcpguard --config ~/.cursor/mcp.json
 mcpguard init --undo
 
-# Run the proxy with allowlisting, slim mode, Merkle-chained tracing, and destructive command blocking
-mcpguard wrap --slim --allow read_file --trace trace.jsonl --merkle --block-destructive -- python -m my_mcp_server
+# Run the proxy with allowlisting, slim mode, and hash-chained tracing
+mcpguard wrap --slim --allow read_file --trace trace.jsonl --hash-chain -- python -m my_mcp_server
 mcpguard wrap --sandbox -- npx -y @modelcontextprotocol/server-filesystem /tmp
 mcpguard trace-verify --trace trace.jsonl
 ```
@@ -92,6 +103,15 @@ Measured with `mcpguard audit --format json` across 8 public Node (`npx`) and Py
 | `sequential-thinking` | 1 | ~606 |
 | `puppeteer` | 7 | ~516 |
 | `fetch` | 1 | ~309 |
+
+## How `mcpguard` compares
+
+| Tool | Primary strength | Where it wins over `mcpguard` | Where `mcpguard` wins |
+| --- | --- | --- | --- |
+| **Pipelock** | Runtime egress/DLP proxy for agents | Deeper response scanning & prompt-injection/DLP policies | Tiny 2-dep Go binary, RFC 8785 lockfile + Ed25519 pinning, `--slim` token audit |
+| **Snyk Agent Scan** | Static & CI security scanning | Broad vulnerability/rule database across agent configs | Local proxy enforcement (`--allow`, `--sandbox`, `--hash-chain`) + token diet |
+| **mcp-slim** | Semantic tool discovery / context savings | Stronger embedding-based tool ranking | Zero ML runtime, instant cold start, combined with cryptographic schema pinning |
+| **Docker MCP Gateway** | Containerized MCP server management | Full container isolation & centralized registry/UI | No Docker daemon required; single binary drop-in for local stdio/HTTP servers |
 
 ## Exit codes
 

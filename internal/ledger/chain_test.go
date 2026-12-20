@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestMerkleLedger_ValidAndTamperDetection(t *testing.T) {
+func TestHashChainLedger_ValidAndTamperDetection(t *testing.T) {
 	var buf bytes.Buffer
 	mw := NewWriter(&buf)
 
