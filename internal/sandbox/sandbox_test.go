@@ -41,8 +41,20 @@ func TestWrapCommand_ErrorsAndDarwinExecution(t *testing.T) {
 		t.Fatal("expected error for empty command")
 	}
 	if runtime.GOOS != "darwin" {
+		if runtime.GOOS == "linux" {
+			if _, err := exec.LookPath("bwrap"); err != nil {
+				if _, werr := WrapCommand(context.Background(), []string{"echo", "hi"}); werr == nil {
+					t.Fatal("expected fail-closed error on Linux without bwrap")
+				}
+				return
+			}
+			if _, err := WrapCommand(context.Background(), []string{"echo", "hi"}); err != nil {
+				t.Fatalf("expected WrapCommand to succeed on Linux with bwrap: %v", err)
+			}
+			return
+		}
 		if _, err := WrapCommand(context.Background(), []string{"echo", "hi"}); err == nil {
-			t.Fatal("expected fail-closed error on non-darwin OS")
+			t.Fatal("expected fail-closed error on unsupported OS")
 		}
 		return
 	}
